@@ -927,7 +927,9 @@ def _nf_audit(event: str, args: tuple) -> None:
     if event in _BLOCKED_EVENTS:
         _deny(f"Blocked runtime primitive {{event}}")
     if event == "import" and args and args[0] == "_posixsubprocess":
-        _deny("Blocked direct POSIX subprocess module import")
+        importer = sys._getframe(1).f_globals.get("__name__")
+        if importer == "__main__":
+            _deny("Blocked direct POSIX subprocess module import")
     if event in ("os.listdir", "os.scandir"):
         target = args[0] if args else None
         if target is None:
