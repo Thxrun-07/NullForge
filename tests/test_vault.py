@@ -210,7 +210,7 @@ def test_execute_exploit_timeout_at_five_seconds(
 ) -> None:
     _, _, sandbox = vault_workspace
     res = sandbox.execute_exploit("while True: pass")
-    assert res["timed_out"] is True
+    assert res["timed_out"] is True, res
     assert res["exit_code"] == -9
     assert "SIGKILL: Hard 5.0s execution boundary exceeded" in res["stderr"]
     assert res["duration_ms"] >= 4800.0
@@ -267,7 +267,7 @@ def test_sandbox_virtualenv_and_pytest_compatibility_with_empty_env(
     monkeypatch.setenv("OPENAI_API_KEY", "sk-do-not-leak")
 
     res = sandbox.execute_exploit("import pytest; print(pytest.__version__)")
-    assert res["exit_code"] == 0
+    assert res["exit_code"] == 0, res
     assert res["stdout"].strip() != ""
 
     suite_res = sandbox.run_test_suite()

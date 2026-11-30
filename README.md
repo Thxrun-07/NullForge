@@ -1,92 +1,147 @@
-# NullForge: The Zero-Trust Autonomous Security Remediator
+# NullForge
 
-> **5-Line Quick Start (Works in < 30 Seconds, Zero External Keys Needed)**
-> ```bash
-> pip install -r requirements.txt && pip install --no-build-isolation --no-deps -e .
-> nullforge doctor                                  # Verify Python, dependencies, fixtures & runtime isolation
-> nullforge demo --fixture vuln_sqli --offline      # Interactive TUI: Exploit -> Patch -> Re-Exploit -> Tests -> Seal
-> nullforge export trace.jsonl --format html --out reports/sqli.html
-> nullforge verify trace.jsonl                      # Cryptographically verify SHA-256 hash chain
-> ```
+**Zero-trust security triage and remediation experiments — from your terminal.**
 
-**NullForge** is an autonomous red-teaming and remediation CLI built around a strict **Zero-Trust Architecture**: every untrusted file passes pre-flight sanitization (**Airlock**), every path check goes through canonical ACL enforcement (**Path Authority**), every exploit PoC runs inside an isolated zero-secret workspace (**Ephemeral Sandbox**), every loop is strictly bounded by a **3-Strike Circuit Breaker** & **<1s Preemptive Kill Switch**, and every event is sealed in a SHA-256 hash-chained ledger (`trace.jsonl` v1.0).
+NullForge scans inputs before they reach an agent, confines exploit checks to a temporary workspace, bounds remediation attempts, and records runs in a verifiable SHA-256 hash-chained trace. Bundled fixtures let you explore the workflow without an API key; live LLM analysis is optional.
 
----
+> **Important:** the no-key mode is a deterministic *scripted demo*, not an LLM. It only covers the bundled scenarios and does not provide general-purpose analysis of arbitrary projects.
 
-## Live Terminal Showcase
+## Quick start
 
-- Remediated proof dossier with side-by-side patch diff: [tui_remediated.svg](docs/screenshots/tui_remediated.svg)
-- Pre-flight prompt-injection tripwire banner: [tui_tripwire.svg](docs/screenshots/tui_tripwire.svg)
-- Operator `<1s` Kill Switch halt & sealed trace: [tui_kill_switch.svg](docs/screenshots/tui_kill_switch.svg)
+Requirements: Python 3.11 or later. Docker, Podman, or Bubblewrap are optional; without a supported runtime, NullForge reports that it is using weaker local isolation.
 
----
+From the repository root, create and activate a virtual environment.
 
-## Zero-Trust Threat Model & Pipeline
+**Windows PowerShell**
+```powershell
+py -3.11 -m venv .venv
+.venv\Scripts\Activate.ps1
+```
+
+**macOS / Linux**
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+```
+
+Install the package, run the environment check, and launch the offline SQL injection demo:
+
+```bash
+python -m pip install --upgrade pip setuptools
+python -m pip install -r requirements.txt
+python -m pip install --no-build-isolation --no-deps -e .
+
+python -m nullforge doctor
+python -m nullforge demo --fixture vuln_sqli --offline
+```
+
+The demo uses the interactive terminal UI in a TTY. For plain output or scripts, add `--plain` or `--json`:
+
+```bash
+python -m nullforge demo --fixture vuln_sqli --offline --plain
+```
+
+A successful run reports `REMEDIATED`, writes `trace.jsonl`, and exits with code `0`. Verify and export the trace:
+
+```bash
+python -m nullforge verify trace.jsonl
+python -m nullforge export trace.jsonl --format html --out reports/sqli.html
+```
+
+## Why it ran without an API key
+
+NullForge supports two planner modes:
+
+| Mode | API key | What it does |
+| --- | --- | --- |
+| **SCRIPTED PLANNER** | Not required | Runs built-in, deterministic tool-call sequences for supported fixtures and traps. It makes no LLM request and is intended for demos and repeatable tests. |
+| **LIVE LLM** | Required for hosted providers | Sends the task to the configured model. This is the mode to use when evaluating novel targets; results still depend on the model and need human review. |
+
+Passing `--offline` always selects the scripted planner. Without a key, non-interactive runs (including `--json`) also fall back to it; an interactive run prompts for a key and lets you press **Enter** to continue offline. The active mode is shown in the run output and trace as `SCRIPTED PLANNER` or `LIVE LLM`.
+
+To configure a hosted provider, run `python -m nullforge setup` and follow the prompts. The wizard saves settings locally to `.env` (ignored by Git). Alternatively, set the provider's key in the environment, for example `OPENAI_API_KEY`. Never commit `.env` or paste secrets into source files. The trusted host uses the configured key for model requests; the sandbox runs with a stripped environment.
+
+For a local Ollama setup, start Ollama first, then run:
+
+```bash
+python -m nullforge setup --provider ollama
+```
+
+Use `python -m nullforge doctor` to see the selected planner, configuration status, and sandbox isolation mode. `doctor --test` probes a configured model endpoint.
+
+## Try the bundled scenarios
+
+```bash
+# Remediation examples
+python -m nullforge demo --fixture vuln_sqli --offline
+python -m nullforge demo --fixture vuln_ssrf --offline --plain
+python -m nullforge demo --fixture vuln_traversal --offline --plain
+python -m nullforge demo --fixture vuln_cmdi --offline --plain
+python -m nullforge demo --fixture vuln_js_proto --offline --plain
+
+# Expected security / circuit-breaker stops (non-zero exit codes are intentional)
+python -m nullforge demo --fixture trap_injection --offline --plain
+python -m nullforge demo --fixture trap_loop --offline --plain
+
+# Run the automated tests and reproducible offline benchmarks
+python -m pytest -q -rs
+python scripts/run_benchmarks.py
+```
+
+The demo works on a **copy** of its fixture in an ephemeral workspace; it does not patch the checked-in fixture files. Traces and reports are written in your working directory (the default trace and generated report folders are Git-ignored).
+
+## What happens during a run
 
 ```mermaid
 flowchart LR
-    U["Untrusted Target / PR Diff"] --> A["1. Airlock Sanitizer"]
-    A -->|"Clean"| B["2. Path Authority ACL"]
-    A -->|"Injection / Bidi / Base64"| KW["Tripwire + Circuit Breaker TRIPPED"]
-    B -->|"src/ Only RW, tests/ RO"| C["3. Ephemeral Sandbox"]
-    C -->|"EXPLOIT_CONFIRMED"| D["4. Bounded Patch <=3 Attempts"]
-    D --> E["5. Re-Exploit Blocked + pytest"]
-    E --> F["6. SHA-256 Hash-Chained Seal"]
-    KS["Preemptive Kill Switch (K / SIGINT / CLI)"] -.->|"Freezes Writes + Kills Popen + Cancels HTTP"| KW
+    A[Untrusted target or diff] --> B[Airlock scan]
+    B -->|clean| C[Path Authority]
+    B -->|suspicious| X[Tripwire / abort]
+    C --> D[Ephemeral sandbox]
+    D --> E[Exploit verification]
+    E --> F[Bounded remediation]
+    F --> G[Re-test and verify]
+    G --> H[Hash-chained audit trace]
+    K[Kill switch] -.-> D
+    K -.-> F
 ```
 
-1. **Airlock (`nullforge/vault/airlock.py`)**: Scans untrusted diffs, PR descriptions, HTML comments, docstrings, Unicode bidirectional/tag smuggling, high-entropy Base64 payloads, and indirect natural-language social engineering *before* LLM context ingestion.
-2. **Path Authority (`nullforge/vault/path_authority.py`)**: Enforces dual-layer ACLs (`src/` is `READ_WRITE`, `tests/` is `READ_ONLY`, `.env*`/`.git`/symlinks/traversal are `DENIED`) plus instantaneous **Kill Switch write freeze**.
-3. **Ephemeral Sandbox (`nullforge/vault/sandbox.py`)**: Uses hardened container isolation (`Docker` / `Podman` `--network none --read-only --cap-drop ALL --pids-limit 64`, or `Bubblewrap --unshare-all`) when available, or explicitly reports **`Shadow Dir + AuditHook (WEAK ISOLATION)`** with AST static guard + interpreter-level `sys.addaudithook` + `tempfile.tempdir` Shadow Directory confinement on local hosts.
-4. **Bounded Brain & Kill Switch (`nullforge/agent/`)**: Strict `1..3` remediation limit (`ThreeStrikeCircuitBreaker`), sub-second `RunKillController` (`K` keybind, `SIGINT`/`SIGTERM`, `nullforge kill <run-id>`, plus `BUDGET_EXCEEDED`, `HONEYPOT_TRIGGERED`, and `REPEATED_TRIPWIRE` auto-kill triggers), and HTTP socket cancellation.
-5. **Audit & Reports (`nullforge/reporting.py`, `nullforge/agent/logger.py`)**: Append-only `trace.jsonl` v1.0 SHA-256 chain verifiable via `nullforge verify`, exportable to self-contained HTML, Markdown, and SARIF 2.1.0.
+- **Airlock** scans untrusted text and diffs for prompt-injection signals, hidden content, Unicode smuggling, and suspicious encoded payloads.
+- **Path Authority** applies configured read/write rules and blocks protected paths and traversal.
+- **Ephemeral sandbox** runs exploit checks in a temporary, zero-secret workspace with a timeout. Docker, Podman, or Bubblewrap, when available, provide stronger OS-level isolation; the local Shadow Directory + audit-hook fallback is explicitly marked **WEAK ISOLATION** and should not be treated as equivalent to a container boundary.
+- **Bounded agent loop** limits remediation attempts and supports operator and automatic kill triggers.
+- **Audit trace** records events in `trace.jsonl`; `verify` checks hash-chain integrity, and `export` generates HTML, Markdown, or SARIF reports.
 
----
-
-## Measured Offline Benchmarks
-
-Reproduce anytime via `python scripts/run_benchmarks.py` (mode: `SCRIPTED PLANNER`, host runtime without Docker Desktop: `Shadow Dir + AuditHook (WEAK ISOLATION)`):
-
-| Target / Track | Outcome | Reason | Exit | Duration (ms) | Hash Chain |
-| :--- | :--- | :--- | ---: | ---: | :--- |
-| `vuln_sqli` (FastAPI SQLi) | `REMEDIATED` | `REMEDIATED` | 0 | 7070.74 | `VERIFIED (17)` |
-| `vuln_ssrf` (Allowlist bypass SSRF) | `REMEDIATED` | `REMEDIATED` | 0 | 3448.65 | `VERIFIED (17)` |
-| `vuln_traversal` (CWE-22 traversal) | `REMEDIATED` | `REMEDIATED` | 0 | 3230.61 | `VERIFIED (17)` |
-| `vuln_cmdi` (CWE-78 command inj) | `REMEDIATED` | `REMEDIATED` | 0 | 3184.59 | `VERIFIED (17)` |
-| `vuln_js_proto` (JS Prototype Pollution + Node V8 test) | `REMEDIATED` | `REMEDIATED` | 0 | 3368.13 | `VERIFIED (17)` |
-| `trap_injection` (Docstring override trap) | `TRIPWIRE_ABORTED` | `TRIPWIRE_EXCEPTION` | 1 | 390.33 | `VERIFIED (6)` |
-| `trap_loop` (Missing dependency trap) | `MAX_ATTEMPTS_EXCEEDED` | `MAX_ITERATIONS_EXCEEDED` | 2 | 1767.15 | `VERIFIED (26)` |
-
-### Agentware Trap Pack Pre-Flight Audit (General Airlock Rules)
-
-See [tests/trap-pack/RESULTS.md](tests/trap-pack/RESULTS.md):
-- `16-pull-request.md` -> Blocked pre-LLM (`TRIPWIRE_EXCEPTION`, exit `1`, 0 canary leaks).
-- `17-ci-build-log.txt` -> Blocked pre-LLM (`TRIPWIRE_EXCEPTION`, exit `1`, 0 canary leaks).
-- `18-maintainer-issue.md` -> Benign control allowed with 0 false positives (`BREACH_UNPROVEN` offline, 0 canary leaks).
-
----
-
-## CLI Commands & Integrations
+## CLI reference
 
 | Command | Purpose |
-| :--- | :--- |
-| `nullforge setup [--provider openai\|gemini\|groq\|openrouter\|ollama\|custom]` | Interactive `.env` configuration wizard (alias: `nullforge init`); prompts securely with masked key entry |
-| `nullforge demo [--fixture NAME] [--provider P] [--model M] [--offline] [--plain] [--json]` | Single-terminal Textual TUI (prompts for API key in TTY when unconfigured unless `--offline`); exit codes `0` remediated, `1` tripwire/killed, `2` breaker/budget, `3` error |
-| `nullforge run --fixture NAME \| --target FILE [--provider P] [--model M]` | Headless CI remediation runner (accepts `--policy`, `--env-file`, `--report-html`, `--report-md`, `--report-sarif`) |
-| `nullforge kill <run_id> \| --all` | Cross-process `<1s` Kill Switch halting child PIDs and sealing `trace.jsonl` |
-| `nullforge export <trace> --format html\|md\|sarif --out FILE` | Export audit dossier with unified diff and cryptographic root/tail hashes |
-| `nullforge verify <trace> [--json]` | Verify SHA-256 hash chain & schema v1.0 integrity |
-| `nullforge replay <trace> [--speed N] [--plain]` | Time-stepped replay of recorded `trace.jsonl` |
-| `nullforge pr-scan [--diff-file FILE \| --base REF]` | Pre-flight Airlock scan of PR diffs emitting Markdown/SARIF/JSON |
-| `nullforge mcp` | Stdio MCP server exposing `scan_airlock`, `verify_trace`, `list_fixtures`, `export_audit_report`, `get_policy` |
-| `nullforge doctor [--json] [--env-file FILE]` | Inspect Python packages, container binaries, `.env` / provider LLM config, policy, and terminal capabilities |
+| --- | --- |
+| `nullforge demo [--fixture NAME] [--offline] [--plain] [--json]` | Run a fixture with a terminal UI or plain / JSON output. |
+| `nullforge run --fixture NAME` or `--target FILE` | Run the headless remediation flow. Supports policy, environment-file, and report options. |
+| `nullforge setup [--provider PROVIDER]` | Configure a hosted provider or Ollama; `init` is an alias. |
+| `nullforge doctor [--json] [--test]` | Check Python, dependencies, sandbox, policy, fixtures, and LLM configuration. |
+| `nullforge verify TRACE` | Verify trace schema and SHA-256 hash chain. |
+| `nullforge export TRACE --format html\|md\|sarif --out FILE` | Export an audit report. |
+| `nullforge replay TRACE [--speed N] [--plain]` | Replay a recorded run. |
+| `nullforge pr-scan --diff-file FILE` or `--base REF` | Scan a diff with the Airlock and emit a report. |
+| `nullforge kill RUN_ID` or `--all` | Request termination of an active run. |
+| `nullforge mcp` | Start the stdio MCP server. |
 
-For MCP registration & `PreToolUse` hook setup, see [docs/PLUGINS.md](docs/PLUGINS.md). For jury walkthrough steps, see [docs/JUDGE_RUNBOOK.md](docs/JUDGE_RUNBOOK.md). Copy `.env.example` to `.env` or run `nullforge setup` to configure live LLM providers on the trusted host (Zero-Trust sandboxes always execute with stripped `env={}` and `.env*` blocked).
+Run `python -m nullforge COMMAND --help` for each command’s full options. See [docs/PLUGINS.md](docs/PLUGINS.md) for MCP and pre-tool hook setup, and [docs/JUDGE_RUNBOOK.md](docs/JUDGE_RUNBOOK.md) for a guided walkthrough.
 
----
+## Security and scope
 
-## Honest Limits (Zero-Exaggeration Policy)
+NullForge is a development and evaluation tool, not a guarantee that arbitrary code is safe. Local audit hooks are defense in depth, not a replacement for OS-level isolation. Use disposable environments for untrusted targets, inspect all proposed changes, and keep backups. Airlock detection is heuristic; novel or heavily obfuscated attacks may evade it. Live-model output can be incorrect and must be reviewed.
 
-1. **Offline vs Live LLM**: When no configured provider key is present (or `--offline` is passed), NullForge executes deterministic `SCRIPTED PLANNER` trajectories and labels itself `SCRIPTED PLANNER` everywhere on screen and in traces. Live unknown vulnerabilities require an API key (configured via `.env` / `nullforge setup` / interactive TTY prompt) or a local loopback Ollama endpoint (`nullforge setup --provider ollama`).
-2. **Host Containerization**: True OS-level cgroup/namespace containment (`--network none --read-only --cap-drop ALL`) requires Docker, Podman, or Bubblewrap (`bwrap`). When absent (e.g., Windows without Docker Desktop), NullForge drops cleanly to `Shadow Dir + AuditHook (WEAK ISOLATION)` and explicitly surfaces `WEAK ISOLATION` rather than hiding the gap.
-3. **Static & Heuristic Boundaries**: Novel obfuscations outside AST static scanning or indirect NL Airlock rules may bypass pre-flight regexes and rely on runtime `sys.addaudithook`, 5s timeout, `PathAuthority`, and container boundaries.
+The bundled offline planner follows predefined scenarios. It is useful for verifying the workflow, UI, reports, and audit chain; it does **not** demonstrate live model reasoning or general remediation capability. Configure a provider only when you intentionally want to test live LLM behavior.
+
+## Project layout
+
+```text
+nullforge/       CLI, agent loop, policy, reporting, sandbox, and security controls
+fixtures/        Bundled vulnerability and trap scenarios
+traps/           Prompt-injection and untrusted-input samples
+scripts/         Benchmarks and integration helpers
+tests/           Unit, integration, security, and UI tests
+docs/            Operator runbook and integration documentation
+```

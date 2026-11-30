@@ -38,7 +38,10 @@ def test_tui_live_remediation_proof_diff_and_keybinds(tmp_path: Path, monkeypatc
                     break
             await pilot.pause(0.1)
             assert app.state.completed is True
-            assert app.state.final_status == "REMEDIATED"
+            assert app.state.final_status == "REMEDIATED", (
+                f"status={app.state.final_status!r}; error={app.state.error_message!r}; "
+                f"sandbox={app.state.sandbox_lines[-5:]!r}"
+            )
             assert app.state.proof_verdict == "BREACH CONFIRMED > BLOCKED"
             assert app.state.patched_files == ["src/app.py"]
             assert app.state.airlock_hits == 0

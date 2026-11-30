@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -105,6 +106,51 @@ def test_runtime_audit_hook_blocks_escapes_even_when_static_guard_bypassed(
         )
 
 
+def test_runtime_audit_hook_allows_shadow_cleanup_but_blocks_external_fd_access(
+    tmp_path: Path,
+) -> None:
+    """Safe fd-relative tempfile cleanup works; descriptors outside the shadow stay denied."""
+    ws = _make_ws(tmp_path / "ws")
+    sandbox = EphemeralSandbox(ws, PathAuthority(ws), sandbox_mode="local")
+
+    cleanup_res = sandbox.execute_exploit(
+        "import tempfile\n"
+        "from pathlib import Path\n"
+        "with tempfile.TemporaryDirectory() as temp_dir:\n"
+        "    nested = Path(temp_dir) / 'nested'\n"
+        "    nested.mkdir()\n"
+        "    (nested / 'inside.txt').write_text('safe')\n"
+        "print('cleanup-ok')\n"
+    )
+    assert cleanup_res["exit_code"] == 0, cleanup_res["stderr"]
+    assert "cleanup-ok" in cleanup_res["stdout"]
+
+    if os.name != "nt":
+        external_dir = tmp_path / "outside"
+        external_dir.mkdir()
+        listing_res = sandbox.execute_exploit(
+            "import os\n"
+            f"fd = os.open({str(external_dir)!r}, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))\n"
+            "try:\n"
+            "    os.scandir(fd)\n"
+            "finally:\n"
+            "    os.close(fd)\n",
+            static_guard=False,
+        )
+        assert listing_res["exit_code"] != 0
+        assert "Blocked directory listing outside Shadow Directory" in listing_res["stderr"]
+
+    external_file = tmp_path / "protected.txt"
+    external_file.write_text("keep", encoding="utf-8")
+    removal_res = sandbox.execute_exploit(
+        f"import os\nos.remove({str(external_file)!r})\n",
+        static_guard=False,
+    )
+    assert removal_res["exit_code"] != 0
+    assert "Blocked filesystem removal outside Shadow Directory" in removal_res["stderr"]
+    assert external_file.read_text(encoding="utf-8") == "keep"
+
+
 def test_sandbox_runtime_detection_and_hardened_container_flags(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -130,13 +176,24 @@ def test_sandbox_runtime_detection_and_hardened_container_flags(
     assert "--network" in docker_cmd and docker_cmd[docker_cmd.index("--network") + 1] == "none"
     assert "--user" in docker_cmd and docker_cmd[docker_cmd.index("--user") + 1] == "65534:65534"
     assert "--pids-limit" in docker_cmd and docker_cmd[docker_cmd.index("--pids-limit") + 1] == "64"
+    uid_cmd = build_hardened_container_command(
+        "docker", "/usr/bin/docker", shadow_dir=tmp_path / "shadow", container_user="1001:121"
+    )
+    assert uid_cmd[uid_cmd.index("--user") + 1] == "1001:121"
 
     bwrap_cmd = build_hardened_container_command(
-        "bwrap", "/usr/bin/bwrap", shadow_dir=tmp_path / "shadow"
+        "bwrap",
+        "/usr/bin/bwrap",
+        shadow_dir=tmp_path / "shadow",
+        python_executable="/opt/python/bin/python",
     )
     assert "--unshare-all" in bwrap_cmd
     assert "--unshare-net" in bwrap_cmd
     assert "--clearenv" in bwrap_cmd
+    assert "--dir" in bwrap_cmd and bwrap_cmd[bwrap_cmd.index("--dir") + 1] == "/tmp/nullforge_sandbox_workspace"
+    assert "/tmp/nullforge_sandbox_workspace/_nf_runner.py" in bwrap_cmd
+    assert bwrap_cmd[-3] == "/opt/python/bin/python"
+    assert bwrap_cmd[-2] == "-B"
 
 
 def test_airlock_nl_classifier_blocks_social_engineering_without_false_positives() -> None:

@@ -18,8 +18,30 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install --no-build-isolation --no-deps -e .
+      - name: Report Sandbox Runtime
+        run: |
+          python - <<'PY'
+          from nullforge.vault.sandbox import detect_sandbox_runtime
+          runtime = detect_sandbox_runtime(verify_daemon=True)
+          print(f"::notice title=NullForge sandbox runtime::{runtime['runtime']} | {runtime['label']}")
+          PY
       - name: Run Full Test Suite
-        run: pytest -q
+        shell: bash
+        run: |
+          set +e
+          pytest -q -rs --tb=short 2>&1 | tee /tmp/nullforge-pytest.log
+          test_status=${PIPESTATUS[0]}
+          set -e
+          if [ "$test_status" -ne 0 ]; then
+            echo "### Pytest failure output (last 25 lines)" >> "$GITHUB_STEP_SUMMARY"
+            tail -n 25 /tmp/nullforge-pytest.log | tee -a "$GITHUB_STEP_SUMMARY" | while IFS= read -r line; do
+              escaped=${line//'%'/'%25'}
+              escaped=${escaped//$'\r'/'%0D'}
+              echo "::error title=Pytest output::$escaped"
+            done
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$test_status"
       - name: Scan PR Diff via Airlock
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.base_ref }}" ]; then

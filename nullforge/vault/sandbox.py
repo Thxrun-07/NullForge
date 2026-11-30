@@ -165,7 +165,29 @@ def detect_sandbox_runtime(
         elif verify_daemon and runtime == "bwrap":
             try:
                 bwrap_probe = subprocess.run(
-                    [binary, "--unshare-all", "--ro-bind", "/", "/", "/bin/true"],
+                    [
+                        binary,
+                        "--unshare-all",
+                        "--unshare-net",
+                        "--die-with-parent",
+                        "--ro-bind",
+                        "/",
+                        "/",
+                        "--dev",
+                        "/dev",
+                        "--proc",
+                        "/proc",
+                        "--tmpfs",
+                        "/tmp",
+                        "--dir",
+                        "/tmp/nullforge_probe",
+                        "--chdir",
+                        "/tmp/nullforge_probe",
+                        "--clearenv",
+                        sys.executable,
+                        "-c",
+                        "pass",
+                    ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=3.0,
@@ -208,6 +230,8 @@ def build_hardened_container_command(
     shadow_dir: Path,
     runner_filename: str = "_nf_runner.py",
     image: str = DEFAULT_CONTAINER_IMAGE,
+    container_user: str = "65534:65534",
+    python_executable: str = "python3",
 ) -> list[str]:
     """Build hardened container / namespace command arguments for zero-network execution."""
     if runtime in {"docker", "podman"}:
@@ -225,7 +249,7 @@ def build_hardened_container_command(
             "--security-opt",
             "no-new-privileges",
             "--user",
-            "65534:65534",
+            container_user,
             "--cpus",
             "0.5",
             "--memory",
@@ -257,14 +281,17 @@ def build_hardened_container_command(
             "/proc",
             "--tmpfs",
             "/tmp",
+            "--dir",
+            "/tmp/nullforge_sandbox_workspace",
             "--bind",
             str(shadow_dir),
-            "/workspace",
+            "/tmp/nullforge_sandbox_workspace",
             "--chdir",
-            "/workspace",
+            "/tmp/nullforge_sandbox_workspace",
             "--clearenv",
-            "python3",
-            f"/workspace/{runner_filename}",
+            python_executable,
+            "-B",
+            f"/tmp/nullforge_sandbox_workspace/{runner_filename}",
         ]
     raise ValueError(f"Unsupported container runtime: {runtime!r}")
 
@@ -786,7 +813,11 @@ class EphemeralSandbox:
         shadow_literal = json.dumps(shadow_str)
         ws_literal = json.dumps(ws_str)
         attack_literal = json.dumps(attack_str)
-        return f"""import os, runpy, sys, tempfile as _nf_tempfile
+        return f"""import os, runpy, stat as _nf_stat, sys, tempfile as _nf_tempfile
+try:
+    import fcntl as _nf_fcntl
+except ImportError:
+    _nf_fcntl = None
 
 _SHADOW_DIR = os.path.normcase({shadow_literal})
 _HOST_WS = os.path.normcase({ws_literal})
@@ -837,19 +868,71 @@ def _deny(msg: str) -> None:
 def _is_under_dir(path_val: str, root_dir: str) -> bool:
     return path_val == root_dir or path_val.startswith(root_dir + os.sep)
 
+def _fd_real_path(fd: int) -> str | None:
+    if not isinstance(fd, int) or isinstance(fd, bool) or fd < 0:
+        return None
+    try:
+        before = os.fstat(fd)
+        if not _nf_stat.S_ISDIR(before.st_mode):
+            return None
+    except OSError:
+        return None
+
+    target = None
+    for fd_root in ("/proc/self/fd", "/dev/fd", "/proc/curproc/fd"):
+        try:
+            target = os.readlink(fd_root + "/" + str(fd))
+            break
+        except (OSError, ValueError):
+            continue
+    if target is None and sys.platform == "darwin" and _nf_fcntl is not None:
+        try:
+            raw_path = _nf_fcntl.fcntl(fd, getattr(_nf_fcntl, "F_GETPATH", 50), b"\\0" * 1024)
+            target = os.fsdecode(raw_path.split(b"\\0", 1)[0])
+        except (OSError, ValueError, TypeError):
+            return None
+    if not target or not os.path.isabs(target) or target.endswith(" (deleted)"):
+        return None
+
+    real_path = os.path.normcase(os.path.realpath(target))
+    try:
+        resolved = os.stat(real_path)
+        after = os.fstat(fd)
+    except OSError:
+        return None
+    if (resolved.st_dev, resolved.st_ino) != (after.st_dev, after.st_ino):
+        return None
+    return real_path
+
+def _resolve_audit_path(path_value, dir_fd=None) -> str | None:
+    if not isinstance(path_value, (str, bytes, os.PathLike)):
+        return None
+    raw_path = os.fsdecode(path_value)
+    if not raw_path or raw_path.startswith("<"):
+        return None
+    if dir_fd is not None and dir_fd != -1 and not os.path.isabs(raw_path):
+        base_path = _fd_real_path(dir_fd)
+        if base_path is None:
+            return None
+        raw_path = os.path.join(base_path, raw_path)
+    return os.path.normcase(os.path.realpath(raw_path))
+
 def _nf_audit(event: str, args: tuple) -> None:
     if event in _BLOCKED_EVENTS:
         _deny(f"Blocked runtime primitive {{event}}")
     if event in ("os.listdir", "os.scandir"):
         target = args[0] if args else None
         if target is None:
-            raw_dir = os.getcwd()
+            real_dir = os.path.normcase(os.path.realpath(os.getcwd()))
         elif isinstance(target, (str, bytes, os.PathLike)):
-            raw_dir = os.fsdecode(target)
+            real_dir = os.path.normcase(os.path.realpath(os.fsdecode(target)))
+        elif isinstance(target, int) and not isinstance(target, bool):
+            real_dir = _fd_real_path(target)
+            if real_dir is None:
+                _deny(f"Blocked unresolved directory descriptor ({{event}})")
         else:
-            _deny(f"Blocked fd-based directory listing ({{event}})")
+            _deny(f"Blocked invalid directory listing target ({{event}})")
             return
-        real_dir = os.path.normcase(os.path.realpath(raw_dir))
         norm_dir = real_dir.replace("\\\\", "/").lower()
         if _is_under_dir(real_dir, _HOST_WS):
             _deny(f"Blocked host workspace directory listing ({{event}})")
@@ -864,6 +947,11 @@ def _nf_audit(event: str, args: tuple) -> None:
             _deny(f"Blocked sensitive directory listing ({{event}})")
         if not any(_is_under_dir(real_dir, prefix) for prefix in _ALLOWED_LIST_PREFIXES):
             _deny(f"Blocked directory listing outside Shadow Directory ({{event}})")
+    if event in ("os.remove", "os.rmdir") and args:
+        dir_fd = args[1] if len(args) > 1 else None
+        real_path = _resolve_audit_path(args[0], dir_fd)
+        if real_path is None or not _is_under_dir(real_path, _SHADOW_DIR):
+            _deny(f"Blocked filesystem removal outside Shadow Directory ({{event}})")
     if event in ("socket.connect", "socket.sendto") and len(args) >= 2:
         addr = args[1]
         if isinstance(addr, tuple) and addr:
@@ -875,12 +963,13 @@ def _nf_audit(event: str, args: tuple) -> None:
         if host and host not in _LOCAL_HOSTS:
             _deny(f"Blocked outbound DNS resolution -> {{host}}")
     elif event == "open" and args and isinstance(args[0], (str, bytes, os.PathLike)):
-        if len(args) >= 4 and args[3] is not None:
-            _deny("Blocked dir_fd file open")
         raw_p = os.fsdecode(args[0])
         if raw_p.startswith("<"):
             return
-        real_p = os.path.normcase(os.path.realpath(raw_p))
+        dir_fd = args[3] if len(args) >= 4 else None
+        real_p = _resolve_audit_path(raw_p, dir_fd)
+        if real_p is None:
+            _deny("Blocked unresolved file path or directory descriptor")
         base = os.path.basename(real_p).lower()
         norm_p = real_p.replace("\\\\", "/").lower()
         mode = str(args[1]) if len(args) > 1 and isinstance(args[1], str) else "r"
@@ -909,6 +998,7 @@ def _nf_audit(event: str, args: tuple) -> None:
 sys.addaudithook(_nf_audit)
 sys.path.insert(0, _SHADOW_DIR)
 sys.argv = [_ATTACK_PATH]
+os.environ.clear()
 runpy.run_path(_ATTACK_PATH, run_name="__main__")
 """
 
@@ -1094,9 +1184,9 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
             runner_script = shadow_dir / "_nf_runner.py"
             if use_container:
                 runner_source = self._build_runtime_audit_runner(
-                    shadow_dir=PurePosixPath("/workspace"),
+                    shadow_dir=PurePosixPath("/tmp/nullforge_sandbox_workspace"),
                     workspace_root=self.workspace_root,
-                    attack_script=PurePosixPath("/workspace/attack.py"),
+                    attack_script=PurePosixPath("/tmp/nullforge_sandbox_workspace/attack.py"),
                     container_mode=True,
                 )
             else:
@@ -1110,11 +1200,16 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
             started = time.monotonic()
 
             if use_container and isinstance(binary, str):
+                container_user = "65534:65534"
+                if os.name != "nt" and hasattr(os, "getuid") and hasattr(os, "getgid"):
+                    container_user = f"{os.getuid()}:{os.getgid()}"
                 cmd = build_hardened_container_command(
                     runtime,
                     binary,
                     shadow_dir=shadow_dir,
                     runner_filename=runner_script.name,
+                    container_user=container_user,
+                    python_executable=sys.executable,
                 )
                 spawn_env: dict[str, str] = {"PATH": os.environ.get("PATH", "")}
             else:
