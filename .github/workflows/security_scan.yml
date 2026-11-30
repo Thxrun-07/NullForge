@@ -26,12 +26,13 @@ jobs:
           test_status=${PIPESTATUS[0]}
           set -e
           if [ "$test_status" -ne 0 ]; then
-            echo "### Pytest failure summary" >> "$GITHUB_STEP_SUMMARY"
-            grep -E '^(FAILED|ERROR) ' /tmp/nullforge-pytest.log | tee -a "$GITHUB_STEP_SUMMARY" | while IFS= read -r failure; do
-              echo "::error title=Pytest failure::$failure"
+            echo "### Pytest failure output (last 25 lines)" >> "$GITHUB_STEP_SUMMARY"
+            tail -n 25 /tmp/nullforge-pytest.log | tee -a "$GITHUB_STEP_SUMMARY" | while IFS= read -r line; do
+              escaped=${line//'%'/'%25'}
+              escaped=${escaped//$'\r'/'%0D'}
+              echo "::error title=Pytest output::$escaped"
             done
             echo "" >> "$GITHUB_STEP_SUMMARY"
-            tail -n 100 /tmp/nullforge-pytest.log >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$test_status"
       - name: Scan PR Diff via Airlock
