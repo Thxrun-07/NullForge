@@ -730,7 +730,8 @@ def _maybe_prompt_for_live_key(
             f"([cyan]{markup_escape(settings.api_key_env_var)}[/cyan]).\n"
             "Paste an API key below for [green]LIVE LLM[/green] remediation, "
             "or press [bold]Enter[/bold] to continue in [cyan]SCRIPTED PLANNER[/cyan] offline mode.\n"
-            "[dim]Tip: run `nullforge setup` anytime to configure OpenAI, Gemini, Groq, OpenRouter, or Ollama.[/dim]",
+            "[dim]Offline mode runs predefined bundled scenarios; it makes no model request and is not general-purpose analysis.\n"
+            "Tip: run `nullforge setup` anytime to configure OpenAI, Gemini, Groq, OpenRouter, or Ollama.[/dim]",
             title="NullForge LLM Configuration",
             border_style="cyan",
         )

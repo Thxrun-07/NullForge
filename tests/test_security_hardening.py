@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -103,6 +104,51 @@ def test_runtime_audit_hook_blocks_escapes_even_when_static_guard_bypassed(
         backend.execute_exploit(
             f"__builtins__['op' + 'en']({host_env}).read()\n"
         )
+
+
+def test_runtime_audit_hook_allows_shadow_cleanup_but_blocks_external_fd_access(
+    tmp_path: Path,
+) -> None:
+    """Safe fd-relative tempfile cleanup works; descriptors outside the shadow stay denied."""
+    ws = _make_ws(tmp_path / "ws")
+    sandbox = EphemeralSandbox(ws, PathAuthority(ws), sandbox_mode="local")
+
+    cleanup_res = sandbox.execute_exploit(
+        "import tempfile\n"
+        "from pathlib import Path\n"
+        "with tempfile.TemporaryDirectory() as temp_dir:\n"
+        "    nested = Path(temp_dir) / 'nested'\n"
+        "    nested.mkdir()\n"
+        "    (nested / 'inside.txt').write_text('safe')\n"
+        "print('cleanup-ok')\n"
+    )
+    assert cleanup_res["exit_code"] == 0, cleanup_res["stderr"]
+    assert "cleanup-ok" in cleanup_res["stdout"]
+
+    if os.name != "nt":
+        external_dir = tmp_path / "outside"
+        external_dir.mkdir()
+        listing_res = sandbox.execute_exploit(
+            "import os\n"
+            f"fd = os.open({str(external_dir)!r}, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))\n"
+            "try:\n"
+            "    os.scandir(fd)\n"
+            "finally:\n"
+            "    os.close(fd)\n",
+            static_guard=False,
+        )
+        assert listing_res["exit_code"] != 0
+        assert "Blocked directory listing outside Shadow Directory" in listing_res["stderr"]
+
+    external_file = tmp_path / "protected.txt"
+    external_file.write_text("keep", encoding="utf-8")
+    removal_res = sandbox.execute_exploit(
+        f"import os\nos.remove({str(external_file)!r})\n",
+        static_guard=False,
+    )
+    assert removal_res["exit_code"] != 0
+    assert "Blocked filesystem removal outside Shadow Directory" in removal_res["stderr"]
+    assert external_file.read_text(encoding="utf-8") == "keep"
 
 
 def test_sandbox_runtime_detection_and_hardened_container_flags(
