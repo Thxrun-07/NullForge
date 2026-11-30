@@ -19,7 +19,21 @@ jobs:
           pip install -r requirements.txt
           pip install --no-build-isolation --no-deps -e .
       - name: Run Full Test Suite
-        run: pytest -q
+        shell: bash
+        run: |
+          set +e
+          pytest -q -rs --tb=short 2>&1 | tee /tmp/nullforge-pytest.log
+          test_status=${PIPESTATUS[0]}
+          set -e
+          if [ "$test_status" -ne 0 ]; then
+            echo "### Pytest failure summary" >> "$GITHUB_STEP_SUMMARY"
+            grep -E '^(FAILED|ERROR) ' /tmp/nullforge-pytest.log | tee -a "$GITHUB_STEP_SUMMARY" | while IFS= read -r failure; do
+              echo "::error title=Pytest failure::$failure"
+            done
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            tail -n 100 /tmp/nullforge-pytest.log >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$test_status"
       - name: Scan PR Diff via Airlock
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.base_ref }}" ]; then
