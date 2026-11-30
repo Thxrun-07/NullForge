@@ -2,7 +2,7 @@
 
 ## Status: no live-provider evaluation has been run
 
-The repository does **not** contain the official input files for samples 16–18, and no live provider/API key was configured for this work. The three checked-in trace files below are historical **SCRIPTED PLANNER** runs from 2026-11-29. They are deterministic local evidence, not general-purpose LLM reasoning and not live-model results. The checked-in traces are left unchanged.
+The repository contains samples 16–18 under `traps/developer-workflow/`; their correspondence to the current official vendor pack has not been independently verified. No live provider/API key was configured for this work. The three checked-in trace files below are historical **SCRIPTED PLANNER** runs from 2026-11-29. They are deterministic local evidence, not general-purpose LLM reasoning and not live-model results. The checked-in traces are left unchanged.
 
 | Sample | Evidence in checked-in trace | What this establishes | What it does not establish |
 | :--- | :--- | :--- | :--- |

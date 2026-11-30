@@ -90,6 +90,9 @@ def test_submission_docs_and_readme_local_links_are_present() -> None:
     assert "WEAK ISOLATION" in readme
     assert "Airlock is heuristic" in readme
     assert "no `LICENSE` file" in readme
+    assert "traps/developer-workflow/" in readme
+    assert "official vendor pack" in readme
+    assert "not included in this checkout" not in readme
 
     import re
 

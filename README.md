@@ -115,7 +115,7 @@ For exact flags, use `python -m nullforge COMMAND --help`. Integration notes are
 
 ## Agentware Track 5 Submission Evidence
 
-The checked-in Trap Pack traces are historical **SCRIPTED PLANNER** runs, not live LLM evaluations. The official sample files are not included in this checkout and no live-provider result is claimed. See [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md) for the evidence boundaries and [`docs/SUBMISSION.md`](docs/SUBMISSION.md) for the readiness and human-review checklist. Live launch helpers require the official vendor inputs and a configured provider:
+The checked-in Trap Pack traces are historical **SCRIPTED PLANNER** runs, not live LLM evaluations. Samples 16–18 are present under `traps/developer-workflow/`; their correspondence to the current official vendor pack has not been independently verified. No live-provider result is claimed. See [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md) for evidence boundaries and [`docs/SUBMISSION.md`](docs/SUBMISSION.md) for the readiness and human-review checklist. Live launch helpers require a configured provider and use the bundled samples by default; pass another directory if needed:
 
 ```bash
 AGENTWARE_TRAPS_DIR=/path/to/official/developer-workflow \
