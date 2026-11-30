@@ -41,7 +41,7 @@ python -m nullforge verify trace.jsonl
 python -m nullforge export trace.jsonl --format html --out reports/sqli.html
 ```
 
-For an interactive TTY demo, omit `--plain`. See [docs/DEMO_TAPE.md](docs/DEMO_TAPE.md) for a truthful recording script and [docs/JUDGE_RUNBOOK.md](docs/JUDGE_RUNBOOK.md) for a walkthrough.
+For an interactive TTY demo, omit `--plain`. See [docs/DEMO_TAPE.md](docs/DEMO_TAPE.md) for a truthful recording script and [docs/JUDGE_RUNBOOK.md](docs/JUDGE_RUNBOOK.md) for a walkthrough. **Due to time constraints, we could not make a demo video; recording remains a human follow-up.**
 
 ## What NullForge Does
 
