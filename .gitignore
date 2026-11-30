@@ -15,3 +15,9 @@ reports/
 *.db
 .venv/
 venv/
+.tox/
+.mypy_cache/
+.hypothesis/
+coverage/
+htmlcov/
+.coverage
