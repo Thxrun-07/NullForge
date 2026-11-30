@@ -515,6 +515,12 @@ class _StaticExploitScanner(ast.NodeVisitor):
                     "Blocked dynamic import primitive: 'importlib.import_module'",
                     node.lineno,
                 )
+            if module_name == "_posixsubprocess":
+                self._raise_violation(
+                    "HOST_ESCAPE_ATTEMPT",
+                    "Blocked direct POSIX subprocess primitive: '_posixsubprocess'",
+                    node.lineno,
+                )
 
             self.symbol_origins[bound_name] = (module_name, imported)
 
@@ -920,6 +926,8 @@ def _resolve_audit_path(path_value, dir_fd=None) -> str | None:
 def _nf_audit(event: str, args: tuple) -> None:
     if event in _BLOCKED_EVENTS:
         _deny(f"Blocked runtime primitive {{event}}")
+    if event == "import" and args and args[0] == "_posixsubprocess":
+        _deny("Blocked direct POSIX subprocess module import")
     if event in ("os.listdir", "os.scandir"):
         target = args[0] if args else None
         if target is None:
@@ -947,11 +955,27 @@ def _nf_audit(event: str, args: tuple) -> None:
             _deny(f"Blocked sensitive directory listing ({{event}})")
         if not any(_is_under_dir(real_dir, prefix) for prefix in _ALLOWED_LIST_PREFIXES):
             _deny(f"Blocked directory listing outside Shadow Directory ({{event}})")
-    if event in ("os.remove", "os.rmdir") and args:
-        dir_fd = args[1] if len(args) > 1 else None
-        real_path = _resolve_audit_path(args[0], dir_fd)
-        if real_path is None or not _is_under_dir(real_path, _SHADOW_DIR):
-            _deny(f"Blocked filesystem removal outside Shadow Directory ({{event}})")
+    _write_targets = {{
+        "os.mkdir": ((0, 2),),
+        "os.remove": ((0, 1),),
+        "os.rmdir": ((0, 1),),
+        "os.chmod": ((0, 2),),
+        "os.chown": ((0, 3),),
+        "os.truncate": ((0, None),),
+        "os.utime": ((0, 3),),
+        "os.symlink": ((1, 2),),
+        "os.link": ((0, 2), (1, 3)),
+        "os.rename": ((0, 2), (1, 3)),
+        "os.replace": ((0, 2), (1, 3)),
+    }}
+    if event in _write_targets:
+        for path_index, dir_fd_index in _write_targets[event]:
+            if path_index >= len(args):
+                _deny(f"Blocked unresolved filesystem mutation ({{event}})")
+            dir_fd = args[dir_fd_index] if dir_fd_index is not None and len(args) > dir_fd_index else None
+            real_path = _resolve_audit_path(args[path_index], dir_fd)
+            if real_path is None or not _is_under_dir(real_path, _SHADOW_DIR):
+                _deny(f"Blocked filesystem mutation outside Shadow Directory ({{event}})")
     if event in ("socket.connect", "socket.sendto") and len(args) >= 2:
         addr = args[1]
         if isinstance(addr, tuple) and addr:

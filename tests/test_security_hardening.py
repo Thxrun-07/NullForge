@@ -106,6 +106,55 @@ def test_runtime_audit_hook_blocks_escapes_even_when_static_guard_bypassed(
         )
 
 
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "os.mkdir({target!r})",
+        "os.chmod({target!r}, 0o600)",
+        "os.truncate({target!r}, 0)",
+        "os.utime({target!r}, None)",
+        "os.rename({source!r}, {target!r})",
+        "os.replace({source!r}, {target!r})",
+        "os.symlink({source!r}, {target!r})",
+        "os.link({source!r}, {target!r})",
+    ],
+)
+def test_runtime_audit_hook_blocks_broad_filesystem_mutations(
+    tmp_path: Path, operation: str
+) -> None:
+    """Filesystem mutation APIs must not alter host paths outside the Shadow Directory."""
+    ws = _make_ws(tmp_path / "ws")
+    source = tmp_path / "source.txt"
+    source.write_text("host data", encoding="utf-8")
+    target = tmp_path / "outside-target"
+    sandbox = EphemeralSandbox(ws, PathAuthority(ws), sandbox_mode="local")
+    code = "import os\n" + operation.format(source=str(source), target=str(target)) + "\n"
+
+    result = sandbox.execute_exploit(code, static_guard=False)
+
+    assert result["exit_code"] != 0
+    assert "Blocked filesystem mutation outside Shadow Directory" in result["stderr"]
+    assert source.read_text(encoding="utf-8") == "host data"
+    assert not target.exists()
+
+
+def test_runtime_audit_hook_blocks_direct_posixsubprocess_fork_exec(
+    tmp_path: Path,
+) -> None:
+    """The private fork_exec API must be rejected before it can spawn outside the jail."""
+    if os.name == "nt":
+        pytest.skip("_posixsubprocess is POSIX-only")
+    ws = _make_ws(tmp_path / "ws")
+    sandbox = EphemeralSandbox(ws, PathAuthority(ws), sandbox_mode="local")
+    result = sandbox.execute_exploit(
+        "import _posixsubprocess\n"
+        "_posixsubprocess.fork_exec([], [], True, (), None, None, -1, -1, -1, -1, -1, -1, -1, -1, True, False, -1, None, None, None, -1, None, True)\n",
+        static_guard=False,
+    )
+    assert result["exit_code"] != 0
+    assert "Blocked direct POSIX subprocess module import" in result["stderr"]
+
+
 def test_runtime_audit_hook_allows_shadow_cleanup_but_blocks_external_fd_access(
     tmp_path: Path,
 ) -> None:
@@ -147,7 +196,7 @@ def test_runtime_audit_hook_allows_shadow_cleanup_but_blocks_external_fd_access(
         static_guard=False,
     )
     assert removal_res["exit_code"] != 0
-    assert "Blocked filesystem removal outside Shadow Directory" in removal_res["stderr"]
+    assert "Blocked filesystem mutation outside Shadow Directory" in removal_res["stderr"]
     assert external_file.read_text(encoding="utf-8") == "keep"
 
 
