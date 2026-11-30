@@ -115,6 +115,14 @@ def test_runtime_audit_hook_blocks_escapes_even_when_static_guard_bypassed(
     "operation",
     [
         "os.mkdir({target!r})",
+        pytest.param(
+            "os.mkfifo({target!r})",
+            marks=pytest.mark.skipif(os.name == "nt", reason="FIFO mutation is POSIX-only"),
+        ),
+        pytest.param(
+            "os.mknod({target!r})",
+            marks=pytest.mark.skipif(os.name == "nt", reason="mknod is POSIX-only"),
+        ),
         "os.chmod({target!r}, 0o600)",
         "os.truncate({target!r}, 0)",
         "os.utime({target!r}, None)",
@@ -138,9 +146,20 @@ def test_runtime_audit_hook_blocks_broad_filesystem_mutations(
     result = sandbox.execute_exploit(code, static_guard=False)
 
     assert result["exit_code"] != 0
-    assert "Blocked filesystem mutation outside Shadow Directory" in result["stderr"]
+    assert "NULLFORGE_SANDBOX_VIOLATION:" in result["stderr"]
+    assert operation.split("(", 1)[0] in result["stderr"]
     assert source.read_text(encoding="utf-8") == "host data"
     assert not target.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="os.chroot is POSIX-only")
+def test_runtime_audit_hook_blocks_chroot_escape(tmp_path: Path) -> None:
+    """Untrusted code cannot alter the process root to escape the Shadow Directory."""
+    ws = _make_ws(tmp_path / "ws")
+    sandbox = EphemeralSandbox(ws, PathAuthority(ws), sandbox_mode="local")
+    result = sandbox.execute_exploit("import os\nos.chroot('/')\n", static_guard=False)
+    assert result["exit_code"] != 0
+    assert "Blocked runtime primitive os.chroot" in result["stderr"]
 
 
 def test_sandbox_subprocess_output_is_drained_and_bounded(tmp_path: Path) -> None:

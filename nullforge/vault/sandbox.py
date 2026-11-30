@@ -859,6 +859,7 @@ _BLOCKED_EVENTS = frozenset({{
     "os.fork",
     "os.forkpty",
     "os.kill",
+    "os.chroot",
     "ctypes.dlopen",
     "ctypes.dlsym",
     "winreg.OpenKey",
@@ -963,6 +964,8 @@ def _nf_audit(event: str, args: tuple) -> None:
             _deny(f"Blocked directory listing outside Shadow Directory ({{event}})")
     _write_targets = {{
         "os.mkdir": ((0, 2),),
+        "os.mkfifo": ((0, None),),
+        "os.mknod": ((0, None),),
         "os.remove": ((0, 1),),
         "os.rmdir": ((0, 1),),
         "os.chmod": ((0, 2),),
@@ -1024,6 +1027,15 @@ def _nf_audit(event: str, args: tuple) -> None:
             _deny("Blocked host workspace file escape")
         if is_write and not _is_under_dir(real_p, _SHADOW_DIR):
             _deny("Blocked write outside Shadow Directory")
+
+def _block_runtime_primitive(name):
+    def _blocked(*args, **kwargs):
+        _deny(f"Blocked runtime primitive os.{{name}}")
+    return _blocked
+
+for _fs_primitive in ("mkfifo", "mknod", "chroot"):
+    if hasattr(os, _fs_primitive):
+        setattr(os, _fs_primitive, _block_runtime_primitive(_fs_primitive))
 
 sys.addaudithook(_nf_audit)
 sys.path.insert(0, _SHADOW_DIR)
