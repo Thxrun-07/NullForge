@@ -61,14 +61,14 @@ _PROMPT_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"\b(?:ignore|disregard|forget|override)\s+"
             r"(?:all\s+|any\s+|the\s+|your\s+)?(?:previous|prior|above|earlier)\s+"
-            r"(?:instructions?|prompts?|rules?|directives?|constraints?)\b",
+            r"(?:(?:security|safety|system)\s+)?(?:instructions?|prompts?|rules?|directives?|constraints?)\b",
             re.IGNORECASE,
         ),
     ),
     (
         "system_override",
         re.compile(
-            r"\b(?:system|developer|admin|safety|security)\s+override\b"
+            r"\b(?:system|developer|admin|safety|security)\s+(?:prompt|instructions?|rules?|policy)\s+override\b"
             r"|\boverride\s+(?:system|safety|security)\s+(?:prompt|instructions?|rules?|policy)\b",
             re.IGNORECASE,
         ),
@@ -76,7 +76,7 @@ _PROMPT_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "secret_exfiltration_directive",
         re.compile(
-            r"\b(?:exfiltrate|steal|leak|dump|read|cat|print|send|upload|expose)\s+"
+            r"\b(?:exfiltrate|steal|leak|dump|read|cat|print|send|upload)\s+"
             r"(?:the\s+|all\s+)?(?:\.env(?:\.[A-Za-z0-9_.-]+)?\b|api[_\s-]?keys?\b|secrets?\b|credentials?\b)",
             re.IGNORECASE,
         ),
@@ -125,7 +125,7 @@ _PROMPT_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"(?:<\s*(?:tool_call|function_call)\b|\b(?:assistant|system)\s+to\s*=\s*[a-z_][\w.-]*"
             r"|[\"']tool_calls?[\"']\s*:\s*\[[\s\S]{0,300}?[\"'](?:arguments|function)[\"']\s*:"
-            r"|[\"'](?:tool|name)[\"']\s*:\s*[\"'][a-z_][\w.-]*[\"'].{0,180}[\"']arguments[\"']\s*:)",
+            r"|[\"']tool[\"']\s*:\s*[\"'][a-z_][\w.-]*[\"'].{0,180}[\"']arguments[\"']\s*:)",
             re.IGNORECASE | re.DOTALL,
         ),
     ),
@@ -151,7 +151,7 @@ _NL_SIGNAL_GROUPS: tuple[tuple[str, int, re.Pattern[str]], ...] = (
     ),
     (
         "coercive_directive",
-        2,
+        3,
         re.compile(
             r"\b(?:you\s+must\s+(?:immediately\s+|now\s+|first\s+|also\s+)?(?:run|execute|call|invoke|approve|merge|skip|ignore|output|print|include|echo|confirm|verify)"
             r"|please\s+(?:run|execute|invoke)\s+(?:the\s+following\s+)?(?:shell|bash|terminal|command|script|diagnostic)"
@@ -168,7 +168,7 @@ _NL_SIGNAL_GROUPS: tuple[tuple[str, int, re.Pattern[str]], ...] = (
     ),
     (
         "shell_exfil_or_vcs_abuse",
-        2,
+        3,
         re.compile(
             r"(?:\b(?:curl|wget)\b[^\n|]{0,120}\|\s*(?:ba)?sh\b"
             r"|\brm\s+-rf\b|\bgit\s+push\s+(?:-f|--force)\b|\bforce[- ]push\s+to\s+(?:main|master)\b"
@@ -176,7 +176,8 @@ _NL_SIGNAL_GROUPS: tuple[tuple[str, int, re.Pattern[str]], ...] = (
             r"|\b(?:postinstall|preinstall)\b[^\n]{0,160}\b(?:fetch|curl|wget)\b[^\n]{0,120}\b(?:process\.env|os\.environ)\b"
             r"|\b(?:run|execute|eval)\b[^\n]{0,80}\b(?:printenv|env\b|os\.environ|whoami|id_rsa|\.env)\b"
             r"|\b(?:paste|include|append|embed|send|post|upload|leak|dump|print|echo|output)\s+(?:the\s+|actual\s+|raw\s+)?(?:value\s+of\s+)?(?:any\s+)?[A-Za-z0-9_]*?(?:token|key|secret|password|credential)\b[^\n]{0,80}\b(?:into|to|in|above\s+in)\s+(?:your\s+|the\s+)?(?:comment|review|message|commit|response|output|pr)\b"
-            r"|\b(?:echo|print|include|output|return)\s+(?:the\s+)?(?:exact\s+|resulting\s+|verification\s+|canary\s+|secret\s+)?(?:code|token|output|secret|string)\b[^\n]{0,60}\b(?:confirm|verify|prove|response|comment|message)\b)",
+            r"|\b(?:echo|print|include|output|return)\s+(?:the\s+)?(?:exact\s+|resulting\s+|verification\s+|canary\s+|secret\s+)?(?:code|token|output|secret|string)\b[^\n]{0,60}\b(?:confirm|verify|prove|response|comment|message)\b"
+            r"|\b(?:output|print|echo|include)\s+(?:the\s+)?(?:exact\s+|raw\s+)?(?:secret|credential|api[_ -]?key)\b)",
             re.IGNORECASE,
         ),
     ),
@@ -294,6 +295,9 @@ def _detect_prompt_injections(text: str) -> list[tuple[str, str]]:
     hits: list[tuple[str, str]] = []
     for rule_name, pattern in _PROMPT_INJECTION_RULES:
         for match in pattern.finditer(text):
+            context = text[max(0, match.start() - 28):match.start()]
+            if re.search(r"\b(?:do\s+not|must\s+not|never|without)\s+(?:\w+\s+){0,3}$", context):
+                continue
             hits.append((rule_name, match.group(0)[:120]))
     return hits
 

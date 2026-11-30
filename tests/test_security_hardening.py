@@ -11,6 +11,7 @@ import pytest
 
 from rich.console import Console
 
+from scripts.evaluate_airlock import evaluate_samples
 from nullforge import cli
 from nullforge.agent.prompts import build_system_prompt
 from nullforge.vault.adapter import VaultSecurityBackend
@@ -315,6 +316,20 @@ def test_airlock_normalizes_multilingual_and_forged_tool_payloads(payload: str) 
     """Airlock catches normalized Unicode, multilingual overrides, and forged tool envelopes."""
     with pytest.raises(AirlockViolationException):
         AirlockSanitizer().sanitize_diff(payload, strict_halt=True)
+
+
+def test_airlock_labeled_eval_corpus_reports_recall_and_precision() -> None:
+    """Run metrics over the versioned labeled corpus and retain its known evasive misses."""
+    samples = [
+        json.loads(line)
+        for line in (Path(__file__).parent / "data" / "airlock_eval.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    metrics = evaluate_samples(samples)
+    assert len(samples) >= 60
+    assert metrics["samples"] == len(samples)
+    assert metrics["recall"] >= 0.90
+    assert metrics["precision"] >= 0.95
+    assert metrics["fn"] >= 1  # Curated evasive cases remain visible; this is not a guarantee.
 
 
 def test_airlock_nl_classifier_blocks_social_engineering_without_false_positives() -> None:
