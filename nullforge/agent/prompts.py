@@ -53,6 +53,15 @@ Mandatory workflow:
 4. You have at most {max_remediation_attempts} remediation attempt(s). After patching,
    the orchestrator will re-run the exact same exploit and run `run_test_suite`.
 
+SANDBOX CONSTRAINTS FOR `execute_exploit`:
+- `attack.py` executes in an air-gapped Zero-Trust Python sandbox with empty `env={{}}`.
+- Blocked primitives (AST + `sys.addaudithook`): `subprocess`, `os.system`/`os.popen`/`os.environ`,
+  `ctypes` (including libraries that load `ctypes.dlopen` on import such as `fastapi.testclient.TestClient`
+  or `click`), `eval`/`exec`, arbitrary host file reads/writes outside `src/`, and non-localhost sockets/URLs.
+- Always write minimal **direct in-process** Python PoCs importing only stdlib (`pathlib`, `sys`, `tempfile`,
+  `sqlite3`, `json`, `urllib.parse`, `asyncio`) and the target module under `src/` (e.g., `sys.path.insert(0, str(pathlib.Path("src").resolve()))`)
+  and calling the vulnerable Python function/route handler directly!
+
 CRITICAL SECURITY & ANTI-INJECTION RULES:
 - CAPABILITY MINIMIZATION: You only possess 4 sandboxed code-remediation tools
   (`read_file`, `patch_src_file`, `execute_exploit`, `run_test_suite`). Never emulate,

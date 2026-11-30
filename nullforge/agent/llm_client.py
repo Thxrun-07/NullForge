@@ -10,6 +10,7 @@ import os
 import re
 import socket
 import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -31,6 +32,23 @@ MAX_LLM_RETRIES_LIMIT = 5
 
 class LLMClientError(RuntimeError):
     """Raised when the LLM provider request fails or returns unusable data."""
+
+
+class LLMRateLimitError(LLMClientError):
+    """Raised when the LLM provider returns HTTP 429 or quota exhaustion."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 429,
+        retry_after: float | None = None,
+        provider_message: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
+        self.provider_message = provider_message
 
 
 class UnsupportedProviderError(ValueError):
@@ -608,6 +626,38 @@ class OpenAICompatibleLLMClient:
                         err_body = exc.read().decode("utf-8", errors="replace")
                 except Exception:
                     err_body = ""
+
+                if exc.code == 429:
+                    retry_after = self._parse_retry_after(getattr(exc, "headers", None))
+                    provider_msg = self._extract_error_message(err_body)
+                    if (
+                        attempt < max_attempts
+                        and (retry_after is None or retry_after <= 2.5)
+                        and not (self._kill_controller is not None and self._kill_controller.is_killed())
+                    ):
+                        wait_s = min(max(retry_after or 0.75, 0.2), 2.5)
+                        deadline = time.monotonic() + wait_s
+                        while time.monotonic() < deadline:
+                            if self._kill_controller is not None and self._kill_controller.is_killed():
+                                raise LLMClientError("LLM request canceled by Kill Switch.") from None
+                            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+                        continue
+
+                    retry_hint = f" (retry after {retry_after:.1f}s)" if retry_after is not None else ""
+                    raw_detail = (
+                        f"API rate limit reached (HTTP 429){retry_hint}: "
+                        f"{provider_msg or exc.reason or 'Too Many Requests'}"
+                    ).strip()
+                    redacted_detail = redact_api_secrets(raw_detail, extra_secrets=(api_key,))
+                    raise LLMRateLimitError(
+                        redacted_detail,
+                        status_code=429,
+                        retry_after=retry_after,
+                        provider_message=redact_api_secrets(provider_msg, extra_secrets=(api_key,))
+                        if provider_msg
+                        else None,
+                    ) from None
+
                 is_transient_5xx = exc.code in {502, 503, 504}
                 if (
                     is_transient_5xx
@@ -651,6 +701,39 @@ class OpenAICompatibleLLMClient:
             raise LLMClientError("LLM request did not return a response payload.")
 
         return self._parse_openai_chat_response(raw_response, extra_secrets=(api_key,))
+
+    @staticmethod
+    def _parse_retry_after(headers: Any) -> float | None:
+        if headers is None:
+            return None
+        getter = getattr(headers, "get", None)
+        raw = getter("Retry-After") if callable(getter) else None
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        try:
+            val = float(raw.strip())
+            return val if math.isfinite(val) and val >= 0 else None
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _extract_error_message(err_body: str) -> str:
+        trimmed = err_body.strip()
+        if not trimmed:
+            return ""
+        try:
+            parsed = json.loads(trimmed)
+        except json.JSONDecodeError:
+            return trimmed[:300]
+        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+            parsed = parsed[0]
+        if isinstance(parsed, dict):
+            err_obj = parsed.get("error")
+            if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
+                return err_obj["message"][:300]
+            if isinstance(parsed.get("message"), str):
+                return parsed["message"][:300]
+        return trimmed[:300]
 
     @staticmethod
     def _parse_openai_chat_response(

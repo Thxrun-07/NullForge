@@ -341,7 +341,21 @@ class TelemetryState:
                 self.final_status = "BREACH_UNPROVEN"
                 self.exit_code = 1
             else:
-                self.final_status = "INCONCLUSIVE" if event_type == "inconclusive_termination" else "ERROR"
+                res_meta = ev.get("result") if isinstance(ev.get("result"), dict) else {}
+                upper_err = content.upper()
+                is_rate_limit = bool(res_meta.get("rate_limited")) or any(
+                    tok in upper_err
+                    for tok in ("API RATE LIMIT REACHED", "HTTP 429", "RATE_LIMIT", "QUOTA EXCEEDED")
+                )
+                self.error_message = content
+                if event_type == "inconclusive_termination":
+                    self.final_status = "INCONCLUSIVE"
+                elif is_rate_limit:
+                    self.final_status = "RATE_LIMITED"
+                    self.proof_verdict = "API RATE LIMIT REACHED"
+                    self.tripwire_banner = f"API RATE LIMIT REACHED // {content[:140]}"
+                else:
+                    self.final_status = "ERROR"
                 self.exit_code = 3
                 self._mark_active_failed()
             if not defer_completion:
@@ -550,12 +564,20 @@ class SummaryModal(ModalScreen[None]):
 
     def compose(self) -> ComposeResult:
         st = self._state
-        verdict = markup_escape(st.final_status)
+        verdict = markup_escape(
+            "API RATE LIMIT REACHED" if st.final_status == "RATE_LIMITED" else st.final_status
+        )
         patched_display = markup_escape(", ".join(st.patched_files) or st.diff_file or "(none)")
+        detail_line = (
+            f"Detail: {markup_escape(st.error_message)}\n"
+            if st.error_message.strip()
+            else ""
+        )
         evidence = (
             f"Run ID: {markup_escape(st.run_id)}\n"
             f"Mode: {markup_escape(st.planner_mode)} | Isolation: {markup_escape(st.isolation_mode)}\n"
             f"Verdict: {verdict} (exit={st.exit_code})\n"
+            f"{detail_line}"
             f"Exploit Result: {markup_escape(st.proof_verdict)}\n"
             f"Patched Files: {patched_display}\n"
             f"Unit Tests Passed: {st.tests_passed if st.tests_passed is not None else 'N/A'}\n"
@@ -823,16 +845,24 @@ class NullForgeApp(App[int]):
             err = self._worker_error[0] if self._worker_error else None
             self.state.exit_code = map_demo_exit_code(res, worker_error=err)
             if res is not None:
+                if res.error:
+                    self.state.error_message = res.error
+                err_upper = (res.error or "").upper()
                 if self.state.killed or res.termination_reason == "KILLED_BY_OPERATOR":
                     self.state.killed = True
                     self.state.final_status = "KILLED_BY_OPERATOR"
+                elif self.state.final_status == "RATE_LIMITED" or any(
+                    tok in err_upper
+                    for tok in ("API RATE LIMIT REACHED", "HTTP 429", "QUOTA EXCEEDED")
+                ):
+                    self.state.final_status = "RATE_LIMITED"
+                    self.state.proof_verdict = "API RATE LIMIT REACHED"
+                    self.state.tripwire_banner = f"API RATE LIMIT REACHED // {(res.error or '')[:140]}"
                 else:
                     self.state.final_status = res.status.value
                 self.state.patched_files = list(res.patched_files)
                 self.state.tests_passed = res.tests_passed
                 self.state.termination_reason = res.termination_reason or ""
-                if res.error:
-                    self.state.error_message = res.error
             elif err is not None:
                 self.state.final_status = "ERROR"
                 self.state.error_message = str(err)

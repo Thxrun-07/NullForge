@@ -286,30 +286,42 @@ def resolve_runtime_settings(
     load_dotenv: bool = True,
 ) -> RuntimeSettings:
     """Resolve unified NullForge settings across CLI flags, `.env`, env vars, and policy YAML."""
-    loaded_env = load_env_file(env_file) if load_dotenv else resolve_env_file_path(env_file)
+    loaded_env = (
+        load_env_file(env_file, override=(env_file is not None))
+        if load_dotenv
+        else resolve_env_file_path(env_file)
+    )
     active_policy = policy if policy is not None else load_policy(policy_path)
 
+    env_provider = os.environ.get("NULLFORGE_PROVIDER", "").strip().lower()
     raw_provider = (
         provider
-        or os.environ.get("NULLFORGE_PROVIDER", "")
+        or env_provider
         or DEFAULT_LLM_PROVIDER
     ).strip().lower()
     preset = PROVIDER_PRESETS.get(raw_provider, PROVIDER_PRESETS["custom"])
     effective_provider = raw_provider if raw_provider in PROVIDER_PRESETS else "custom"
+    switched_provider = bool(
+        provider and provider.strip() and env_provider and effective_provider != env_provider
+    )
+
+    def _clean_opt(val: str | None) -> str:
+        text = (val or "").strip()
+        return "" if text.lower() in {"undefined", "null", "none"} else text
 
     effective_base_url = (
-        (base_url or "").strip()
-        or os.environ.get("NULLFORGE_BASE_URL", "").strip()
+        _clean_opt(base_url)
+        or ("" if switched_provider else _clean_opt(os.environ.get("NULLFORGE_BASE_URL")))
         or preset.base_url
     )
     effective_model = (
-        (model or "").strip()
-        or os.environ.get("NULLFORGE_MODEL", "").strip()
+        _clean_opt(model)
+        or ("" if switched_provider else _clean_opt(os.environ.get("NULLFORGE_MODEL")))
         or preset.default_model
     )
     effective_key_env = (
-        (api_key_env_var or "").strip()
-        or os.environ.get("NULLFORGE_API_KEY_ENV", "").strip()
+        _clean_opt(api_key_env_var)
+        or ("" if switched_provider else _clean_opt(os.environ.get("NULLFORGE_API_KEY_ENV")))
         or preset.api_key_env_var
     )
 

@@ -43,6 +43,7 @@ from nullforge.agent.llm_client import (
     LLMClient,
     LLMClientError,
     LLMConfig,
+    LLMRateLimitError,
     LLMResponse,
     LLMToolCall,
     MockLLMClient,
@@ -665,6 +666,21 @@ class AgentLoop:
                                 patched_files=patched_files,
                             )
                         )
+                    is_rate = isinstance(exc, LLMRateLimitError)
+                    rate_result = (
+                        {
+                            "rate_limited": True,
+                            "status_code": exc.status_code,
+                            "retry_after": exc.retry_after,
+                        }
+                        if is_rate
+                        else None
+                    )
+                    rate_ui_note = (
+                        "API RATE LIMIT REACHED (HTTP 429): provider rate limit or quota exceeded."
+                        if is_rate
+                        else None
+                    )
                     return self._finalize_run_outcome(
                         self._finish_error(
                             breaker=breaker,
@@ -680,6 +696,8 @@ class AgentLoop:
                             tests_passed=last_tests_passed,
                             confirmed_exploit_code=confirmed_exploit_code,
                             patched_files=patched_files,
+                            result_meta=rate_result,
+                            safe_ui_content=rate_ui_note,
                         )
                     )
                 except Exception as exc:
@@ -2010,20 +2028,27 @@ class AgentLoop:
         tests_passed: bool | None = None,
         confirmed_exploit_code: str | None = None,
         patched_files: list[str] | None = None,
+        result_meta: dict[str, Any] | None = None,
+        safe_ui_content: str | None = None,
     ) -> AgentLoopResult:
         norm_cat = normalize_error_category(
             error_category, default=ErrorCategory.UNKNOWN_ERROR
         )
-        self._safe_log(
-            breaker=breaker,
-            state=state,
-            event_type="error_termination",
-            status="error",
-            success=False,
-            error_category=norm_cat,
-            error_type=error_type,
-            termination_reason=norm_cat,
-        )
+        redacted_error = redact_api_secrets(error)
+        safe_log_kwargs: dict[str, Any] = {
+            "breaker": breaker,
+            "state": state,
+            "event_type": "error_termination",
+            "status": "error",
+            "success": False,
+            "error_category": norm_cat,
+            "error_type": error_type,
+            "termination_reason": norm_cat,
+            "result": result_meta,
+        }
+        if safe_ui_content is not None:
+            safe_log_kwargs["ui_content"] = redact_api_secrets(safe_ui_content)
+        self._safe_log(**safe_log_kwargs)
         return AgentLoopResult(
             status=RemediationStatus.ERROR,
             final_state=state,
@@ -2037,7 +2062,7 @@ class AgentLoop:
             patched_files=list(patched_files or []),
             conversation_history=history,
             trace_events=self.trace_logger.get_run_events(breaker.execution_id),
-            error=redact_api_secrets(error),
+            error=redacted_error,
             execution_id=breaker.execution_id,
             circuit_breaker_state=breaker.state.value,
             circuit_breaker_tripped=breaker.tripped,

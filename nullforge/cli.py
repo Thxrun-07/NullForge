@@ -474,6 +474,9 @@ def _render_run_abort_from_trace(
             detail = rec["content"]
 
     border, status_label = _status_style_from_name(termination_reason)
+    if any(tok in detail.upper() for tok in ("API RATE LIMIT REACHED", "HTTP 429", "QUOTA EXCEEDED")):
+        border = "yellow"
+        status_label = "[bold black on yellow] API RATE LIMIT REACHED [/bold black on yellow] [bold yellow]QUOTA / THROTTLED[/bold yellow]"
     _print_execution_summary_panel(
         status_label=status_label,
         border=border,
@@ -498,6 +501,10 @@ def _render_run_result(
 ) -> None:
     """Display final outcome summary after ``run_agent_loop`` completes."""
     border, status_label = _status_style_from_name(result.status.value)
+    err_upper = (result.error or "").upper()
+    if any(tok in err_upper for tok in ("API RATE LIMIT REACHED", "HTTP 429", "QUOTA EXCEEDED")):
+        border = "yellow"
+        status_label = "[bold black on yellow] API RATE LIMIT REACHED [/bold black on yellow] [bold yellow]QUOTA / THROTTLED[/bold yellow]"
     _print_execution_summary_panel(
         status_label=status_label,
         border=border,
@@ -771,7 +778,6 @@ def _emit_requested_reports(
 @app.callback()
 def main_callback() -> None:
     """NullForge command-line interface."""
-    load_env_file()
 
 
 @app.command("run")

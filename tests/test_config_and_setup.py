@@ -34,7 +34,6 @@ def _clean_llm_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "NULLFORGE_BASE_URL",
         "NULLFORGE_API_KEY_ENV",
         "NULLFORGE_API_KEY",
-        "NULLFORGE_ENV_FILE",
         "NULLFORGE_OFFLINE",
         "NULLFORGE_TOKEN_BUDGET",
         "NULLFORGE_TIME_BUDGET_SECONDS",
@@ -158,6 +157,21 @@ def test_runtime_settings_provider_isolation_and_precedence(
     )
     assert cli_override.model == "custom-groq-model"
     assert cli_override.api_key == "gsk-1"
+
+    # Switching provider via CLI ignores stale base_url/model from .env (and scrubs "undefined").
+    monkeypatch.setenv("NULLFORGE_PROVIDER", "groq")
+    monkeypatch.setenv("NULLFORGE_MODEL", "undefined")
+    monkeypatch.setenv("NULLFORGE_BASE_URL", PROVIDER_PRESETS["groq"].base_url)
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-after-switch")
+
+    same_provider_cleaned = resolve_runtime_settings(load_dotenv=False)
+    assert same_provider_cleaned.model == PROVIDER_PRESETS["groq"].default_model
+
+    switched = resolve_runtime_settings(provider="gemini", load_dotenv=False)
+    assert switched.provider == "gemini"
+    assert switched.base_url == PROVIDER_PRESETS["gemini"].base_url
+    assert switched.model == PROVIDER_PRESETS["gemini"].default_model
+    assert switched.api_key == "gem-after-switch"
 
 
 def test_llm_config_supports_ollama_and_masks_api_key_override() -> None:
