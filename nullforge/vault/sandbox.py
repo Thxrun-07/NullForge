@@ -282,16 +282,16 @@ def build_hardened_container_command(
             "--tmpfs",
             "/tmp",
             "--dir",
-            "/tmp/nullforge_workspace",
+            "/tmp/nullforge_sandbox_workspace",
             "--bind",
             str(shadow_dir),
-            "/tmp/nullforge_workspace",
+            "/tmp/nullforge_sandbox_workspace",
             "--chdir",
-            "/tmp/nullforge_workspace",
+            "/tmp/nullforge_sandbox_workspace",
             "--clearenv",
             python_executable,
             "-B",
-            f"/tmp/nullforge_workspace/{runner_filename}",
+            f"/tmp/nullforge_sandbox_workspace/{runner_filename}",
         ]
     raise ValueError(f"Unsupported container runtime: {runtime!r}")
 
@@ -1184,9 +1184,9 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
             runner_script = shadow_dir / "_nf_runner.py"
             if use_container:
                 runner_source = self._build_runtime_audit_runner(
-                    shadow_dir=PurePosixPath("/tmp/nullforge_workspace"),
+                    shadow_dir=PurePosixPath("/tmp/nullforge_sandbox_workspace"),
                     workspace_root=self.workspace_root,
-                    attack_script=PurePosixPath("/tmp/nullforge_workspace/attack.py"),
+                    attack_script=PurePosixPath("/tmp/nullforge_sandbox_workspace/attack.py"),
                     container_mode=True,
                 )
             else:
