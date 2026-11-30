@@ -27,3 +27,4 @@ include = ["nullforge*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+testpaths = ["tests"]

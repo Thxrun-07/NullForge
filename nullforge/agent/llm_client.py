@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime
+import email.utils
 import http.client
 import ipaddress
 import json
@@ -14,6 +16,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -33,6 +36,10 @@ MAX_LLM_RETRIES_LIMIT = 5
 class LLMClientError(RuntimeError):
     """Raised when the LLM provider request fails or returns unusable data."""
 
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 class LLMRateLimitError(LLMClientError):
     """Raised when the LLM provider returns HTTP 429 or quota exhaustion."""
@@ -45,8 +52,7 @@ class LLMRateLimitError(LLMClientError):
         retry_after: float | None = None,
         provider_message: str | None = None,
     ) -> None:
-        super().__init__(message)
-        self.status_code = status_code
+        super().__init__(message, status_code=status_code)
         self.retry_after = retry_after
         self.provider_message = provider_message
 
@@ -237,6 +243,18 @@ class LLMClient(Protocol):
     ) -> LLMResponse: ...
 
 
+def _clean_api_key_token(raw: str) -> str:
+    """Strip whitespace, surrounding matching quotes, and optional Bearer prefix."""
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "'"}:
+        text = text[1:-1].strip()
+    if text.lower().startswith("bearer "):
+        text = text[7:].strip()
+        if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "'"}:
+            text = text[1:-1].strip()
+    return text
+
+
 @dataclass(frozen=True)
 class LLMConfig:
     """Secure configuration for OpenAI-compatible Chat Completions endpoints."""
@@ -246,7 +264,7 @@ class LLMConfig:
     api_key_env_var: str = "OPENAI_API_KEY"
     base_url: str = DEFAULT_LLM_BASE_URL
     temperature: float = 0.0
-    max_tokens: int = 2048
+    max_tokens: int = 4096
     timeout_seconds: float = 30.0
     connect_timeout_seconds: float | None = None
     read_timeout_seconds: float | None = None
@@ -346,9 +364,11 @@ class LLMConfig:
 
     def load_api_key(self) -> str:
         """Read the API key from explicit override or configured environment variable."""
-        if isinstance(self.api_key_override, str) and self.api_key_override.strip():
-            return self.api_key_override.strip()
-        value = os.environ.get(self.api_key_env_var, "").strip()
+        if isinstance(self.api_key_override, str):
+            cleaned_override = _clean_api_key_token(self.api_key_override)
+            if cleaned_override:
+                return cleaned_override
+        value = _clean_api_key_token(os.environ.get(self.api_key_env_var, ""))
         if not value:
             if not self.require_api_key and self.allow_local_http_dev:
                 return "local-dev-token"
@@ -433,7 +453,11 @@ class OpenAICompatibleLLMClient:
         if tools:
             body["tools"] = list(tools)
             body["tool_choice"] = "auto"
-            body["parallel_tool_calls"] = self.config.parallel_tool_calls
+            host = (
+                urllib.parse.urlsplit(self.config.base_url).hostname or ""
+            ).lower().rstrip(".")
+            if not host.endswith("generativelanguage.googleapis.com"):
+                body["parallel_tool_calls"] = self.config.parallel_tool_calls
         return body
 
     def _effective_connect_timeout(self) -> float:
@@ -521,34 +545,49 @@ class OpenAICompatibleLLMClient:
         if sock is not None and hasattr(sock, "settimeout"):
             sock.settimeout(read_timeout)
 
-    def generate(
+    def _build_http_error_detail(
         self,
-        messages: Sequence[dict[str, Any]],
-        tools: Sequence[dict[str, Any]],
-    ) -> LLMResponse:
-        """Call an OpenAI-compatible Chat Completions endpoint securely."""
-        validate_llm_endpoint_url(
-            self.config.base_url,
-            allow_local_http_dev=self.config.allow_local_http_dev,
-            allowed_hosts=self.config.allowed_hosts,
-        )
-        api_key = self.config.load_api_key()
-        body = self.build_request_body(messages, tools)
+        status_code: int,
+        reason: Any,
+        err_body: str,
+    ) -> str:
+        extracted = self._extract_error_message(err_body)
+        reason_text = self._sanitize_control_chars(str(reason or ""))
+        body_msg = extracted or reason_text or "Empty error response body"
+        hints = {
+            400: "Check --model, request parameters, or whether the API key is invalid or oversized.",
+            401: f"Check that {self.config.api_key_env_var} contains a valid, unexpired API key.",
+            403: "Request denied by upstream WAF, permissions policy, or region restriction.",
+            404: "Verify --base-url endpoint path and --model name.",
+        }
+        hint = hints.get(status_code)
+        detail = f"LLM HTTP {status_code} error: {body_msg}"
+        return f"{detail} ({hint})" if hint else detail
+
+    def _post_chat_completion(
+        self,
+        body: dict[str, Any],
+        *,
+        api_key: str,
+        connect_timeout: float,
+        read_timeout: float,
+        max_attempts: int,
+    ) -> tuple[str, int | None]:
         payload_bytes = json.dumps(body).encode("utf-8")
         request = urllib.request.Request(
             self.config.base_url,
             data=payload_bytes,
             headers={
                 "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "NullForge/0.1",
                 "Authorization": f"Bearer {api_key}",
             },
             method="POST",
         )
 
-        connect_timeout = self._effective_connect_timeout()
-        read_timeout = self._effective_read_timeout()
-        max_attempts = 1 + self.config.max_retries
         raw_response: str | None = None
+        response_status: int | None = None
 
         for attempt in range(1, max_attempts + 1):
             if self._kill_controller is not None and self._kill_controller.is_killed():
@@ -613,11 +652,25 @@ class OpenAICompatibleLLMClient:
                         raise LLMClientError("LLM request canceled by Kill Switch.")
                     self._verify_response_origin(response)
                     self._apply_read_timeout(response, read_timeout)
-                    raw_response = response.read().decode("utf-8")
+                    raw_status = getattr(response, "status", None)
+                    response_status = raw_status if isinstance(raw_status, int) else 200
+                    raw_response = response.read().decode("utf-8", errors="replace")
                 break
+            except LLMRateLimitError as exc:
+                raise LLMRateLimitError(
+                    redact_api_secrets(str(exc), extra_secrets=(api_key,)),
+                    status_code=exc.status_code,
+                    retry_after=exc.retry_after,
+                    provider_message=redact_api_secrets(
+                        exc.provider_message, extra_secrets=(api_key,)
+                    )
+                    if exc.provider_message
+                    else None,
+                ) from None
             except LLMClientError as exc:
                 raise LLMClientError(
-                    redact_api_secrets(str(exc), extra_secrets=(api_key,))
+                    redact_api_secrets(str(exc), extra_secrets=(api_key,)),
+                    status_code=exc.status_code,
                 ) from None
             except urllib.error.HTTPError as exc:
                 err_body = ""
@@ -665,9 +718,10 @@ class OpenAICompatibleLLMClient:
                     and not (self._kill_controller is not None and self._kill_controller.is_killed())
                 ):
                     continue
-                detail = f"LLM HTTP {exc.code} error: {exc.reason or ''} {err_body[:500]}".strip()
+                detail = self._build_http_error_detail(exc.code, exc.reason, err_body)
                 raise LLMClientError(
-                    redact_api_secrets(detail, extra_secrets=(api_key,))
+                    redact_api_secrets(detail, extra_secrets=(api_key,)),
+                    status_code=exc.code,
                 ) from None
             except (urllib.error.URLError, TimeoutError, ssl.SSLError, OSError) as exc:
                 if self._kill_controller is not None and self._kill_controller.is_killed():
@@ -699,44 +753,187 @@ class OpenAICompatibleLLMClient:
 
         if raw_response is None:
             raise LLMClientError("LLM request did not return a response payload.")
+        return raw_response, response_status
 
+    def generate(
+        self,
+        messages: Sequence[dict[str, Any]],
+        tools: Sequence[dict[str, Any]],
+    ) -> LLMResponse:
+        """Call an OpenAI-compatible Chat Completions endpoint securely."""
+        validate_llm_endpoint_url(
+            self.config.base_url,
+            allow_local_http_dev=self.config.allow_local_http_dev,
+            allowed_hosts=self.config.allowed_hosts,
+        )
+        api_key = self.config.load_api_key()
+        body = self.build_request_body(messages, tools)
+        raw_response, _ = self._post_chat_completion(
+            body,
+            api_key=api_key,
+            connect_timeout=self._effective_connect_timeout(),
+            read_timeout=self._effective_read_timeout(),
+            max_attempts=1 + self.config.max_retries,
+        )
         return self._parse_openai_chat_response(raw_response, extra_secrets=(api_key,))
+
+    def test_connection(self, *, timeout_seconds: float = 12.0) -> dict[str, Any]:
+        """Perform a minimal live probe against the configured LLM endpoint."""
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
+            or float(timeout_seconds) <= 0.0
+        ):
+            raise ValueError("timeout_seconds must be a finite positive number.")
+        bounded_timeout = min(float(timeout_seconds), MAX_LLM_TIMEOUT_SECONDS)
+
+        api_key = ""
+        try:
+            validate_llm_endpoint_url(
+                self.config.base_url,
+                allow_local_http_dev=self.config.allow_local_http_dev,
+                allowed_hosts=self.config.allowed_hosts,
+            )
+            api_key = self.config.load_api_key()
+            body = self.build_request_body(
+                [{"role": "user", "content": "Reply with OK."}],
+                [],
+            )
+            body["max_tokens"] = 16
+            raw_response, status_code = self._post_chat_completion(
+                body,
+                api_key=api_key,
+                connect_timeout=bounded_timeout,
+                read_timeout=bounded_timeout,
+                max_attempts=1,
+            )
+            parsed = self._parse_openai_chat_response(raw_response, extra_secrets=(api_key,))
+            reply_msg = self._sanitize_control_chars(parsed.content or "OK")[:200] or "OK"
+            return {
+                "ok": True,
+                "status_code": status_code,
+                "model": self.config.model,
+                "message": redact_api_secrets(reply_msg, extra_secrets=(api_key,)),
+            }
+        except LLMRateLimitError as exc:
+            return {
+                "ok": False,
+                "status_code": exc.status_code,
+                "model": self.config.model,
+                "message": redact_api_secrets(str(exc), extra_secrets=(api_key,)),
+            }
+        except (LLMClientError, ValueError) as exc:
+            return {
+                "ok": False,
+                "status_code": getattr(exc, "status_code", None),
+                "model": self.config.model,
+                "message": redact_api_secrets(str(exc), extra_secrets=(api_key,)),
+            }
+
+    @staticmethod
+    def _sanitize_control_chars(text: str) -> str:
+        cleaned = "".join(
+            " " if (ord(ch) < 32 or ord(ch) == 127) else ch
+            for ch in text
+        )
+        return " ".join(cleaned.split())
 
     @staticmethod
     def _parse_retry_after(headers: Any) -> float | None:
         if headers is None:
             return None
+        raw: Any = None
         getter = getattr(headers, "get", None)
-        raw = getter("Retry-After") if callable(getter) else None
+        if callable(getter):
+            raw = getter("Retry-After")
+            if raw is None:
+                raw = getter("retry-after")
+        if raw is None and hasattr(headers, "items"):
+            try:
+                for hdr_name, hdr_val in headers.items():
+                    if isinstance(hdr_name, str) and hdr_name.lower() == "retry-after":
+                        raw = hdr_val
+                        break
+            except Exception:
+                raw = None
+
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = float(raw)
+            return val if math.isfinite(val) and val >= 0 else None
         if not isinstance(raw, str) or not raw.strip():
             return None
+        text = raw.strip()
         try:
-            val = float(raw.strip())
+            val = float(text)
             return val if math.isfinite(val) and val >= 0 else None
         except ValueError:
+            pass
+        try:
+            dt = email.utils.parsedate_to_datetime(text)
+        except (TypeError, ValueError):
             return None
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        delta = (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+        return max(0.0, delta) if math.isfinite(delta) else None
 
-    @staticmethod
-    def _extract_error_message(err_body: str) -> str:
+    @classmethod
+    def _extract_error_message(cls, err_body: str) -> str:
         trimmed = err_body.strip()
         if not trimmed:
             return ""
+        lowered_head = trimmed[:256].lower()
+        if lowered_head.startswith("<!doctype") or lowered_head.startswith("<html") or "<html" in lowered_head:
+            title_match = re.search(r"<title[^>]*>(.*?)</title>", trimmed, re.IGNORECASE | re.DOTALL)
+            if title_match:
+                title_text = cls._sanitize_control_chars(title_match.group(1))
+                if title_text:
+                    return f"HTML error response from upstream/WAF: {title_text}"[:300]
+            return "HTML error response from upstream/WAF"
         try:
             parsed = json.loads(trimmed)
         except json.JSONDecodeError:
-            return trimmed[:300]
+            return cls._sanitize_control_chars(trimmed)[:300]
         if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
             parsed = parsed[0]
         if isinstance(parsed, dict):
             err_obj = parsed.get("error")
             if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
-                return err_obj["message"][:300]
+                return cls._sanitize_control_chars(err_obj["message"])[:300]
+            if isinstance(err_obj, str):
+                return cls._sanitize_control_chars(err_obj)[:300]
             if isinstance(parsed.get("message"), str):
-                return parsed["message"][:300]
-        return trimmed[:300]
+                return cls._sanitize_control_chars(parsed["message"])[:300]
+            if isinstance(parsed.get("detail"), str):
+                return cls._sanitize_control_chars(parsed["detail"])[:300]
+        return cls._sanitize_control_chars(trimmed)[:300]
 
     @staticmethod
+    def _coerce_message_content(raw_content: Any) -> str | None:
+        if raw_content is None:
+            return None
+        if isinstance(raw_content, str):
+            return raw_content
+        if isinstance(raw_content, list):
+            parts: list[str] = []
+            for item in raw_content:
+                if isinstance(item, str):
+                    if item:
+                        parts.append(item)
+                elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                    if item["text"]:
+                        parts.append(item["text"])
+                elif item is not None:
+                    parts.append(json.dumps(item, ensure_ascii=True))
+            return "\n".join(parts) if parts else None
+        return str(raw_content)
+
+    @classmethod
     def _parse_openai_chat_response(
+        cls,
         raw_response: str,
         *,
         extra_secrets: Sequence[str] = (),
@@ -744,9 +941,7 @@ class OpenAICompatibleLLMClient:
         """Convert raw OpenAI Chat Completions JSON into `LLMResponse`."""
         try:
             data = json.loads(raw_response)
-            choice = data["choices"][0]
-            message = choice["message"]
-        except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
+        except (json.JSONDecodeError, TypeError) as exc:
             raise LLMClientError(
                 redact_api_secrets(
                     f"Malformed response payload from LLM provider: {exc}",
@@ -754,8 +949,57 @@ class OpenAICompatibleLLMClient:
                 )
             ) from None
 
+        if isinstance(data, dict) and "error" in data and "choices" not in data:
+            err_val = data.get("error")
+            err_code = err_val.get("code") if isinstance(err_val, dict) else None
+            if isinstance(err_val, dict) and isinstance(err_val.get("message"), str):
+                err_msg = cls._sanitize_control_chars(err_val["message"])[:300]
+            elif isinstance(err_val, str):
+                err_msg = cls._sanitize_control_chars(err_val)[:300]
+            else:
+                err_msg = cls._sanitize_control_chars(
+                    json.dumps(err_val, ensure_ascii=True)
+                )[:300]
+            redacted_msg = redact_api_secrets(err_msg, extra_secrets=extra_secrets)
+            if err_code == 429 or (isinstance(err_code, str) and err_code.strip() == "429"):
+                raise LLMRateLimitError(
+                    redact_api_secrets(
+                        f"API rate limit reached (HTTP 429): {redacted_msg}",
+                        extra_secrets=extra_secrets,
+                    ),
+                    status_code=429,
+                    provider_message=redacted_msg or None,
+                )
+            raise LLMClientError(
+                redact_api_secrets(
+                    f"LLM API error: {redacted_msg}",
+                    extra_secrets=extra_secrets,
+                )
+            )
+
+        try:
+            choice = data["choices"][0]
+            message = choice["message"]
+            if not isinstance(message, dict):
+                raise TypeError("choice['message'] must be a JSON object")
+        except (KeyError, IndexError, TypeError) as exc:
+            raise LLMClientError(
+                redact_api_secrets(
+                    f"Malformed response payload from LLM provider: {exc}",
+                    extra_secrets=extra_secrets,
+                )
+            ) from None
+
+        raw_tool_calls = message.get("tool_calls")
+        if raw_tool_calls is None:
+            tool_call_entries: list[Any] = []
+        elif isinstance(raw_tool_calls, list):
+            tool_call_entries = raw_tool_calls
+        else:
+            raise LLMClientError("Malformed response payload from LLM provider: tool_calls must be a list")
+
         parsed_calls: list[LLMToolCall] = []
-        for idx, tc in enumerate(message.get("tool_calls") or []):
+        for idx, tc in enumerate(tool_call_entries):
             if not isinstance(tc, dict):
                 parsed_calls.append(
                     LLMToolCall(
@@ -766,11 +1010,25 @@ class OpenAICompatibleLLMClient:
                     )
                 )
                 continue
-            fn = tc.get("function") or {}
+            raw_id = tc.get("id")
+            call_id = (
+                raw_id.strip()
+                if isinstance(raw_id, str) and raw_id.strip()
+                else f"call_{idx}_{uuid.uuid4().hex[:8]}"
+            )
+            fn = tc.get("function")
+            if not isinstance(fn, dict):
+                parsed_calls.append(
+                    LLMToolCall(
+                        id=call_id,
+                        name="",
+                        arguments=None,
+                        parse_error=f"Malformed tool call function entry at index {idx}.",
+                    )
+                )
+                continue
             raw_args = fn.get("arguments")
             parsed_args, parse_err = parse_tool_arguments_json(raw_args)
-            raw_id = tc.get("id")
-            call_id = raw_id if isinstance(raw_id, str) else ""
             parsed_calls.append(
                 LLMToolCall(
                     id=call_id,
@@ -790,7 +1048,7 @@ class OpenAICompatibleLLMClient:
         )
 
         return LLMResponse(
-            content=message.get("content"),
+            content=cls._coerce_message_content(message.get("content")),
             tool_calls=tuple(parsed_calls),
             stop_reason=str(choice.get("finish_reason") or "stop"),
             tokens_used=tokens_used,

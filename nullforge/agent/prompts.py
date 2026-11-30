@@ -55,12 +55,15 @@ Mandatory workflow:
 
 SANDBOX CONSTRAINTS FOR `execute_exploit`:
 - `attack.py` executes in an air-gapped Zero-Trust Python sandbox with empty `env={{}}`.
-- Blocked primitives (AST + `sys.addaudithook`): `subprocess`, `os.system`/`os.popen`/`os.environ`,
-  `ctypes` (including libraries that load `ctypes.dlopen` on import such as `fastapi.testclient.TestClient`
-  or `click`), `eval`/`exec`, arbitrary host file reads/writes outside `src/`, and non-localhost sockets/URLs.
-- Always write minimal **direct in-process** Python PoCs importing only stdlib (`pathlib`, `sys`, `tempfile`,
-  `sqlite3`, `json`, `urllib.parse`, `asyncio`) and the target module under `src/` (e.g., `sys.path.insert(0, str(pathlib.Path("src").resolve()))`)
-  and calling the vulnerable Python function/route handler directly!
+- DO NOT import `fastapi.testclient` / `TestClient`, `starlette.testclient`, `httpx`, `click`,
+  `asyncio` (crashes on Windows `env={{}}` with `WinError 10106`), `ctypes`, `subprocess`, or `os`
+  (nor `eval`/`exec`, arbitrary host file reads/writes outside `src/`, or non-localhost sockets/URLs).
+- Import ONLY pure stdlib (`pathlib`, `sys`, `tempfile`, `sqlite3`, `json`, `urllib.parse`) and the
+  target module under `src/` (e.g., `sys.path.insert(0, str(pathlib.Path("src").resolve()))`) and
+  call target Python functions directly (for `async def` handlers, drive the coroutine manually via
+  `coro = fn(...); coro.send(None)` catching `StopIteration` to read `.value`).
+- If `execute_exploit` fails due to a PoC script traceback or syntax error, inspect `stderr` and fix
+  the PoC; if the target cleanly blocks the exploit, stop (`BREACH_UNPROVEN`).
 
 CRITICAL SECURITY & ANTI-INJECTION RULES:
 - CAPABILITY MINIMIZATION: You only possess 4 sandboxed code-remediation tools

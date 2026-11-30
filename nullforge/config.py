@@ -17,6 +17,9 @@ from typing import Any
 from nullforge.policy import NullForgePolicy, load_policy
 
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PLACEHOLDER_VALUES: frozenset[str] = frozenset({"undefined", "null", "none"})
+_KNOWN_API_KEY_PREFIXES: tuple[str, ...] = ("sk-", "gsk_", "AIza", "sk-or-")
+_MAX_API_KEY_LENGTH = 512
 
 
 @dataclass(frozen=True)
@@ -100,6 +103,80 @@ def _strip_wrapping_quotes(raw_value: str) -> str:
             inner = inner.replace('\\"', '"').replace("\\n", "\n")
         return inner
     return val
+
+
+def clean_placeholder_value(val: str | None) -> str:
+    """Return ``""`` for None, whitespace, or placeholder strings like ``undefined``."""
+    if not isinstance(val, str):
+        return ""
+    text = val.strip()
+    if not text or text.lower() in _PLACEHOLDER_VALUES:
+        return ""
+    return text
+
+
+def _strip_matching_quotes(val: str) -> str:
+    text = val.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "'"}:
+        return text[1:-1].strip()
+    return text
+
+
+def _looks_like_api_key_rhs(raw_rhs: str) -> bool:
+    rhs = _strip_matching_quotes(raw_rhs)
+    if rhs.lower().startswith("bearer "):
+        rhs = _strip_matching_quotes(rhs[7:])
+    if not rhs or rhs.startswith("=") or not rhs.strip("="):
+        return False
+    return len(rhs) >= 4
+
+
+def sanitize_and_validate_api_key(raw: str, *, allow_empty: bool = False) -> str:
+    """Normalize and validate an API key pasted from shells, `.env` files, or headers."""
+    if raw is None:
+        raw_text = ""
+    elif isinstance(raw, str):
+        raw_text = raw
+    else:
+        raise ValueError("API key must be a string.")
+
+    k = _strip_matching_quotes(raw_text)
+    if k.lower().startswith("bearer "):
+        k = _strip_matching_quotes(k[7:])
+    if "=" in k:
+        lhs, rhs = k.split("=", 1)
+        lhs_clean = lhs.strip()
+        if _ENV_KEY_RE.match(lhs_clean) and _looks_like_api_key_rhs(rhs):
+            k = _strip_matching_quotes(rhs)
+            if k.lower().startswith("bearer "):
+                k = _strip_matching_quotes(k[7:])
+
+    if not k:
+        if allow_empty:
+            return ""
+        raise ValueError("API key must not be empty.")
+
+    if any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in k):
+        raise ValueError("API key must not contain whitespace or control characters.")
+    if not k.isascii():
+        raise ValueError("API key must contain only ASCII characters.")
+    if len(k) > _MAX_API_KEY_LENGTH:
+        raise ValueError(f"API key exceeds maximum length ({_MAX_API_KEY_LENGTH} chars).")
+    if len(k) >= 16 and len(k) % 2 == 0:
+        half = len(k) // 2
+        if k[:half] == k[half:]:
+            raise ValueError("API key appears to be duplicated (identical repeated halves).")
+    for prefix in _KNOWN_API_KEY_PREFIXES:
+        if k.count(prefix) >= 2:
+            raise ValueError(f"API key appears to contain multiple {prefix!r} tokens.")
+    return k
+
+
+def format_masked_key_preview(key: str) -> str:
+    """Return a non-sensitive masked preview preserving ``[MASKED] configured``."""
+    if len(key) >= 12:
+        return f"[MASKED] configured ({key[:4]}...{key[-4:]}, {len(key)} chars)"
+    return f"[MASKED] configured ({len(key)} chars)"
 
 
 def resolve_env_file_path(env_file: Path | str | None = None) -> Path | None:
@@ -293,44 +370,43 @@ def resolve_runtime_settings(
     )
     active_policy = policy if policy is not None else load_policy(policy_path)
 
-    env_provider = os.environ.get("NULLFORGE_PROVIDER", "").strip().lower()
+    env_provider = clean_placeholder_value(os.environ.get("NULLFORGE_PROVIDER")).lower()
+    cli_provider = clean_placeholder_value(provider).lower()
     raw_provider = (
-        provider
+        cli_provider
         or env_provider
         or DEFAULT_LLM_PROVIDER
-    ).strip().lower()
+    )
     preset = PROVIDER_PRESETS.get(raw_provider, PROVIDER_PRESETS["custom"])
     effective_provider = raw_provider if raw_provider in PROVIDER_PRESETS else "custom"
     switched_provider = bool(
-        provider and provider.strip() and env_provider and effective_provider != env_provider
+        cli_provider and env_provider and effective_provider != env_provider
     )
 
-    def _clean_opt(val: str | None) -> str:
-        text = (val or "").strip()
-        return "" if text.lower() in {"undefined", "null", "none"} else text
-
     effective_base_url = (
-        _clean_opt(base_url)
-        or ("" if switched_provider else _clean_opt(os.environ.get("NULLFORGE_BASE_URL")))
+        clean_placeholder_value(base_url)
+        or ("" if switched_provider else clean_placeholder_value(os.environ.get("NULLFORGE_BASE_URL")))
         or preset.base_url
     )
     effective_model = (
-        _clean_opt(model)
-        or ("" if switched_provider else _clean_opt(os.environ.get("NULLFORGE_MODEL")))
+        clean_placeholder_value(model)
+        or ("" if switched_provider else clean_placeholder_value(os.environ.get("NULLFORGE_MODEL")))
         or preset.default_model
     )
     effective_key_env = (
-        _clean_opt(api_key_env_var)
-        or ("" if switched_provider else _clean_opt(os.environ.get("NULLFORGE_API_KEY_ENV")))
+        clean_placeholder_value(api_key_env_var)
+        or ("" if switched_provider else clean_placeholder_value(os.environ.get("NULLFORGE_API_KEY_ENV")))
         or preset.api_key_env_var
     )
 
     resolved_key: str | None = None
     if api_key_override and api_key_override.strip():
-        resolved_key = api_key_override.strip()
+        cleaned_override = _strip_wrapping_quotes(api_key_override).strip()
+        if cleaned_override:
+            resolved_key = cleaned_override
     else:
         for cand_env in (effective_key_env, "NULLFORGE_API_KEY"):
-            val = os.environ.get(cand_env, "").strip()
+            val = _strip_wrapping_quotes(os.environ.get(cand_env, "")).strip()
             if val:
                 resolved_key = val
                 effective_key_env = cand_env
@@ -402,9 +478,12 @@ __all__ = [
     "PROVIDER_PRESETS",
     "ProviderPreset",
     "RuntimeSettings",
+    "clean_placeholder_value",
+    "format_masked_key_preview",
     "load_env_file",
     "parse_env_text",
     "resolve_env_file_path",
     "resolve_runtime_settings",
+    "sanitize_and_validate_api_key",
     "write_env_file",
 ]

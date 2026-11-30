@@ -7,6 +7,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Set up Python
         uses: actions/setup-python@v4
         with:
@@ -19,7 +21,14 @@ jobs:
       - name: Run Full Test Suite
         run: pytest -q
       - name: Scan PR Diff via Airlock
-        run: nullforge pr-scan --format sarif --out reports/pr-scan.sarif
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.base_ref }}" ]; then
+            nullforge pr-scan --base "origin/${{ github.base_ref }}" --format sarif --out reports/pr-scan.sarif
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            nullforge pr-scan --base "HEAD~1" --format sarif --out reports/pr-scan.sarif
+          else
+            nullforge pr-scan --format sarif --out reports/pr-scan.sarif
+          fi
       - name: Run Deterministic Zero-Trust Demo & Export SARIF + MD
         run: |
           nullforge demo --fixture vuln_sqli --offline --json --report-sarif reports/vuln_sqli.sarif --report-md reports/vuln_sqli.md

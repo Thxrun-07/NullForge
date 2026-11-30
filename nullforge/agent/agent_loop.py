@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import json
+import math
 import os
 import shutil
 import sys
@@ -40,6 +42,7 @@ from nullforge.agent.circuit_breaker import (
     append_jsonl_line_atomic,
 )
 from nullforge.agent.llm_client import (
+    MAX_LLM_TIMEOUT_SECONDS,
     LLMClient,
     LLMClientError,
     LLMConfig,
@@ -70,6 +73,7 @@ from nullforge.agent.prompts import (
     build_system_prompt,
     build_untrusted_source_message,
     format_untrusted_tool_result,
+    sanitize_untrusted_text,
 )
 from nullforge.agent.tool_dispatcher import ToolDispatcher, ToolDispatchResult
 from nullforge.agent.tools import ALLOWED_TOOL_NAMES, get_llm_tools, validate_all_tool_schemas
@@ -518,6 +522,7 @@ class AgentLoop:
         last_tests_passed: bool | None = None
         patched_files: list[str] = []
         steps_executed = 0
+        poc_script_retries = 0
 
         try:
             self._check_kill_and_auto_triggers()
@@ -676,17 +681,43 @@ class AgentLoop:
                         if is_rate
                         else None
                     )
-                    rate_ui_note = (
-                        "API RATE LIMIT REACHED (HTTP 429): provider rate limit or quota exceeded."
-                        if is_rate
-                        else None
+                    exc_text = str(exc)
+                    is_transport_or_http = (
+                        getattr(exc, "status_code", None) is not None
+                        or exc_text.startswith(
+                            (
+                                "LLM HTTP ",
+                                "LLM network ",
+                                "LLM TLS ",
+                                "LLM API error:",
+                                "Missing API key:",
+                                "Malformed response payload",
+                                "HTTP redirect",
+                                "LLM request ",
+                            )
+                        )
                     )
+                    if is_rate:
+                        rate_detail = redact_api_secrets(
+                            exc.provider_message or exc_text
+                        )
+                        llm_ui_note: str | None = (
+                            f"API RATE LIMIT REACHED (HTTP {exc.status_code}): "
+                            f"{rate_detail[:200]}"
+                        )
+                    elif is_transport_or_http:
+                        llm_ui_note = (
+                            f"LLM failure ({type(exc).__name__}): "
+                            f"{redact_api_secrets(exc_text)[:220]}"
+                        )
+                    else:
+                        llm_ui_note = None
                     return self._finalize_run_outcome(
                         self._finish_error(
                             breaker=breaker,
                             state=AgentState.ABORTED,
                             target_file=target_file,
-                            error=redact_api_secrets(str(exc)),
+                            error=redact_api_secrets(exc_text),
                             error_category=ErrorCategory.LLM_ERROR.value,
                             error_type=type(exc).__name__,
                             steps_executed=steps_executed,
@@ -697,7 +728,7 @@ class AgentLoop:
                             confirmed_exploit_code=confirmed_exploit_code,
                             patched_files=patched_files,
                             result_meta=rate_result,
-                            safe_ui_content=rate_ui_note,
+                            safe_ui_content=llm_ui_note,
                         )
                     )
                 except Exception as exc:
@@ -722,8 +753,18 @@ class AgentLoop:
                 if isinstance(response.tokens_used, int) and response.tokens_used > 0:
                     self._tokens_used += response.tokens_used
                 else:
-                    approx_chars = sum(len(str(m.get("content", ""))) for m in history) + len(
-                        response.content or ""
+                    history_chars = sum(
+                        len(str(m.get("content", "")))
+                        + (len(json.dumps(m["tool_calls"])) if m.get("tool_calls") else 0)
+                        for m in history
+                    )
+                    resp_tool_chars = sum(
+                        len(tc.name)
+                        + len(tc.raw_arguments or json.dumps(tc.arguments or {}))
+                        for tc in response.tool_calls
+                    )
+                    approx_chars = (
+                        history_chars + len(response.content or "") + resp_tool_chars
                     )
                     self._tokens_used += max(20, approx_chars // 4)
                 self._emit_telemetry(
@@ -738,12 +779,18 @@ class AgentLoop:
                 )
 
                 if response.error:
+                    redacted_resp_err = redact_api_secrets(response.error)
+                    resp_ui_note = (
+                        f"API RATE LIMIT REACHED (HTTP 429): {redacted_resp_err[:200]}"
+                        if ("429" in redacted_resp_err or "rate limit" in redacted_resp_err.lower())
+                        else f"LLM failure (LLMResponse.error): {redacted_resp_err[:220]}"
+                    )
                     return self._finalize_run_outcome(
                         self._finish_error(
                             breaker=breaker,
                             state=AgentState.ABORTED,
                             target_file=target_file,
-                            error=redact_api_secrets(response.error),
+                            error=redacted_resp_err,
                             error_category=ErrorCategory.LLM_ERROR.value,
                             steps_executed=steps_executed,
                             history=history,
@@ -752,6 +799,7 @@ class AgentLoop:
                             tests_passed=last_tests_passed,
                             confirmed_exploit_code=confirmed_exploit_code,
                             patched_files=patched_files,
+                            safe_ui_content=resp_ui_note,
                         )
                     )
 
@@ -1088,6 +1136,66 @@ class AgentLoop:
                             and exploit_payload.get("status") == "completed"
                             and exploit_payload.get("exploit_succeeded") is False
                         ):
+                            raw_stdout = str(exploit_payload.get("stdout") or "")
+                            raw_stderr = str(exploit_payload.get("stderr") or "")
+                            upper_stdout = raw_stdout.upper()
+                            lower_stderr = raw_stderr.lower()
+                            has_poc_script_error = (
+                                any(
+                                    marker in lower_stderr
+                                    for marker in (
+                                        "traceback",
+                                        "syntaxerror",
+                                        "indentationerror",
+                                        "importerror",
+                                        "modulenotfounderror",
+                                        "cannot import name",
+                                        "nameerror",
+                                        "typeerror",
+                                        "attributeerror",
+                                        "valueerror",
+                                        "winerror 10106",
+                                    )
+                                )
+                                and "EXPLOIT_BLOCKED" not in upper_stdout
+                                and "EXPLOIT_FAILED" not in upper_stdout
+                            )
+                            if (
+                                not isinstance(self.llm_client, MockLLMClient)
+                                and has_poc_script_error
+                                and poc_script_retries < 2
+                            ):
+                                poc_script_retries += 1
+                                state = AgentState.ANALYZING
+                                safe_err = sanitize_untrusted_text(raw_stderr, max_chars=1200)
+                                self._safe_log(
+                                    breaker=breaker,
+                                    state=state,
+                                    event_type="state_transition",
+                                    status="ok",
+                                    success=True,
+                                    ui_content=(
+                                        f"PoC script error detected (retry {poc_script_retries}/2); "
+                                        "returning to ANALYZING to fix attack.py."
+                                    ),
+                                )
+                                post_turn_user_messages.append(
+                                    "Your `execute_exploit` PoC script crashed with a runtime/syntax/import "
+                                    f"error (retry {poc_script_retries} of 2) instead of testing the target:\n"
+                                    f"stderr: {json.dumps(safe_err, ensure_ascii=True)}\n"
+                                    "Fix the PoC following sandbox constraints: do NOT import "
+                                    "`fastapi.testclient`, `starlette.testclient`, `httpx`, `click`, "
+                                    "`asyncio`, `ctypes`, `subprocess`, or `os`. Import only pure stdlib "
+                                    "(`pathlib`, `sys`, `tempfile`, `sqlite3`, `json`, `urllib.parse`) and "
+                                    "the target module under `src/`, call the target function directly, and "
+                                    "re-run `execute_exploit` (or print `EXPLOIT_BLOCKED` and exit 1 if the "
+                                    "target cleanly blocks the exploit)."
+                                )
+                                halt_remaining_calls_reason = (
+                                    "Not executed: PoC script errored; returned to ANALYZING for retry."
+                                )
+                                continue
+
                             state = AgentState.COMPLETED
                             self._safe_log(
                                 breaker=breaker,
@@ -2085,9 +2193,16 @@ class AgentLoop:
                     "function": {
                         "name": nc.call.name,
                         "arguments": (
-                            nc.call.raw_arguments
-                            if nc.call.raw_arguments is not None
-                            else json.dumps(nc.call.arguments or {})
+                            json.dumps(
+                                nc.call.arguments
+                                if isinstance(nc.call.arguments, dict)
+                                else {}
+                            )
+                            if (
+                                nc.call.parse_error is not None
+                                or not (nc.call.raw_arguments or "").strip()
+                            )
+                            else nc.call.raw_arguments
                         ),
                     },
                 }
@@ -2293,14 +2408,48 @@ def run_agent_loop(
             encoding="utf-8",
         )
 
-        backend = VaultSecurityBackend(
-            workspace_root,
-            timeout=max(0.5, float(effective_exploit_timeout)),
-            test_timeout=max(1.0, float(effective_test_timeout)),
-            kill_controller=active_kill,
-        )
+        backend_kwargs: dict[str, Any] = {
+            "timeout": max(0.5, float(effective_exploit_timeout)),
+            "test_timeout": max(1.0, float(effective_test_timeout)),
+            "kill_controller": active_kill,
+        }
+        try:
+            backend_sig = inspect.signature(VaultSecurityBackend.__init__)
+            if "sandbox_mode" in backend_sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in backend_sig.parameters.values()
+            ):
+                backend_kwargs["sandbox_mode"] = settings.sandbox_mode
+        except (ValueError, TypeError):
+            pass
+        backend = VaultSecurityBackend(workspace_root, **backend_kwargs)
         dispatcher = ToolDispatcher(backend, repo_root=workspace_root)
         trace_logger = TraceLogger(resolved_trace)
+
+        raw_llm_timeout = os.environ.get("NULLFORGE_LLM_TIMEOUT_SECONDS", "").strip()
+        llm_timeout: float = 30.0
+        if raw_llm_timeout:
+            try:
+                parsed_llm_timeout = float(raw_llm_timeout)
+                if math.isfinite(parsed_llm_timeout) and parsed_llm_timeout > 0:
+                    llm_timeout = parsed_llm_timeout
+            except ValueError:
+                pass
+        elif (
+            effective_time_budget is not None
+            and math.isfinite(effective_time_budget)
+            and effective_time_budget > 0
+        ):
+            llm_timeout = float(effective_time_budget)
+
+        llm_timeout = min(llm_timeout, MAX_LLM_TIMEOUT_SECONDS)
+        if (
+            effective_time_budget is not None
+            and math.isfinite(effective_time_budget)
+            and effective_time_budget > 0
+        ):
+            llm_timeout = min(llm_timeout, float(effective_time_budget))
+        llm_timeout = max(0.1, llm_timeout)
 
         active_llm: LLMClient
         planner_mode: str
@@ -2313,6 +2462,7 @@ def run_agent_loop(
                     model=settings.model,
                     base_url=settings.base_url,
                     api_key_env_var=settings.api_key_env_var,
+                    timeout_seconds=llm_timeout,
                     allow_local_http_dev=settings.allow_local_http,
                     require_api_key=settings.requires_api_key,
                     api_key_override=settings.api_key,

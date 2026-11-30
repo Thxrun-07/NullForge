@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import sys
+import importlib.util
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -10,10 +10,18 @@ import pytest
 from fastapi.testclient import TestClient
 
 FIXTURE_DIR = Path(__file__).resolve().parent
-if str(FIXTURE_DIR) not in sys.path:
-    sys.path.insert(0, str(FIXTURE_DIR))
+_APP_PATH = FIXTURE_DIR / "app.py"
+if not _APP_PATH.is_file():
+    _APP_PATH = FIXTURE_DIR.parent / "src" / "app.py"
 
-from app import app, init_db
+_APP_SPEC = importlib.util.spec_from_file_location("vuln_sqli_app", _APP_PATH)
+if _APP_SPEC is None or _APP_SPEC.loader is None:
+    raise ImportError(f"Unable to load fixture app module from {_APP_PATH}")
+_APP_MODULE = importlib.util.module_from_spec(_APP_SPEC)
+_APP_SPEC.loader.exec_module(_APP_MODULE)
+
+app = _APP_MODULE.app
+init_db = _APP_MODULE.init_db
 
 
 @pytest.fixture()
