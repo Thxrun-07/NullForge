@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+import math
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -20,9 +22,12 @@ from typing import Annotated, Any, Final
 import typer
 from rich.console import Console
 from rich.live import Live
+from rich.markup import escape as markup_escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
+from nullforge.agent.adapters import ALLOWED_TERMINATION_REASONS
 from nullforge.agent.agent_loop import (
     AgentLoopResult,
     RemediationStatus,
@@ -33,21 +38,32 @@ from nullforge.agent.kill_switch import (
     list_active_runs,
     trigger_kill_by_run_id,
 )
-from nullforge.agent.llm_client import validate_llm_endpoint_url
+from nullforge.agent.llm_client import (
+    LLMConfig,
+    OpenAICompatibleLLMClient,
+    redact_api_secrets,
+    validate_llm_endpoint_url,
+)
 from nullforge.agent.logger import verify_audit_log
 from nullforge.config import (
     PROVIDER_PRESETS,
     RuntimeSettings,
+    clean_placeholder_value,
+    format_masked_key_preview,
     load_env_file,
     resolve_runtime_settings,
+    sanitize_and_validate_api_key,
     write_env_file,
 )
 from nullforge.plain_ui import NullForgeDashboard, TraceTailer
 from nullforge.policy import NullForgePolicy, load_policy
-from nullforge.reporting import build_report_model, export_report
+from nullforge.reporting import export_report
 from nullforge.vault.airlock import AirlockSanitizer
 from nullforge.vault.exceptions import AirlockViolationException
 from nullforge.vault.sandbox import detect_sandbox_runtime
+
+
+_ENV_KEY_VAR_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def _resolve_project_root() -> Path:
@@ -282,12 +298,12 @@ def map_demo_exit_code(result: AgentLoopResult | None, *, worker_error: Exceptio
 def _render_validation_error(err: FixtureValidationError) -> None:
     """Display a formatted error panel listing available fixtures."""
     available_block = (
-        "\n".join(f"  - {name}" for name in err.available)
+        "\n".join(f"  - {markup_escape(name)}" for name in err.available)
         if err.available
         else "  (none found)"
     )
     message = (
-        f"[bold red]Error:[/bold red] {err.reason}\n\n"
+        f"[bold red]Error:[/bold red] {markup_escape(err.reason)}\n\n"
         f"[bold]Available fixtures:[/bold]\n{available_block}\n\n"
         f"[dim]Usage: nullforge run --fixture <fixture_name>[/dim]"
     )
@@ -298,8 +314,13 @@ def _render_validation_error(err: FixtureValidationError) -> None:
 
 def _render_cli_error(title: str, reason: str, usage: str) -> None:
     """Display a clean formatted Rich error panel for invalid CLI arguments or targets."""
-    message = f"[bold red]Error:[/bold red] {reason}\n\n[dim]{usage}[/dim]"
-    stderr_console.print(Panel(message, title=title, border_style="red"))
+    message = (
+        f"[bold red]Error:[/bold red] {markup_escape(reason)}\n\n"
+        f"[dim]{markup_escape(usage)}[/dim]"
+    )
+    stderr_console.print(
+        Panel(message, title=markup_escape(title), border_style="red")
+    )
 
 
 def _render_run_started(payload: dict[str, Any], *, planner_mode: str | None = None) -> None:
@@ -310,15 +331,18 @@ def _render_run_started(payload: dict[str, Any], *, planner_mode: str | None = N
 
     is_single_file = payload.get("mode") == "target"
     table.add_row("Mode", "Single Target File" if is_single_file else "Fixture Environment")
-    table.add_row("Target" if is_single_file else "Fixture", str(payload["fixture_name"]))
-    table.add_row("Target Path", str(payload["fixture_path"]))
-    table.add_row("Trace Contract", str(payload["trace_path"]))
+    table.add_row(
+        "Target" if is_single_file else "Fixture",
+        Text(str(payload["fixture_name"])),
+    )
+    table.add_row("Target Path", Text(str(payload["fixture_path"])))
+    table.add_row("Trace Contract", Text(str(payload["trace_path"])))
     table.add_row(
         "Discovered Files",
-        ", ".join(payload["relative_files"]) or "(none)",
+        Text(", ".join(payload["relative_files"]) or "(none)"),
     )
     if planner_mode:
-        table.add_row("Planner Mode", planner_mode)
+        table.add_row("Planner Mode", Text(planner_mode))
     table.add_row("Engine Status", "[bold cyan]LAUNCHING[/bold cyan] (Zero-Trust Vault + Brain)")
 
     stdout_console.print(
@@ -351,16 +375,19 @@ def _print_execution_summary_panel(
     table.add_column("Value", style="white")
     table.add_row("Outcome", status_label)
     if planner_mode:
-        table.add_row("Planner Mode", planner_mode)
-    table.add_row("Execution ID", execution_id or "(none)")
-    table.add_row("Final State", final_state)
+        table.add_row("Planner Mode", Text(planner_mode))
+    table.add_row("Execution ID", Text(execution_id or "(none)"))
+    table.add_row("Final State", Text(final_state))
     table.add_row("Attempts Used", str(attempts_used))
-    table.add_row("Patched Files", ", ".join(patched_files) if patched_files else "(none)")
+    table.add_row(
+        "Patched Files",
+        Text(", ".join(patched_files) if patched_files else "(none)"),
+    )
     table.add_row("Unit Tests Passed", str(tests_passed) if tests_passed is not None else "N/A")
-    table.add_row("Circuit Breaker", f"{cb_state} ({termination_reason or 'OK'})")
-    table.add_row("Audit Trace", str(trace_path.resolve()))
+    table.add_row("Circuit Breaker", Text(f"{cb_state} ({termination_reason or 'OK'})"))
+    table.add_row("Audit Trace", Text(str(trace_path.resolve())))
     if detail:
-        table.add_row("Detail", f"[red]{detail}[/red]")
+        table.add_row("Detail", Text(detail, style="red"))
 
     stdout_console.print(
         Panel(
@@ -409,7 +436,10 @@ def _status_style_from_name(name: str) -> tuple[str, str]:
             "[bold yellow]BUDGET EXCEEDED (AUTO-KILL)[/bold yellow]",
         ),
     }
-    return styles.get(name, ("red", f"[bold red]{name or 'ABORTED'}[/bold red]"))
+    return styles.get(
+        name,
+        ("red", f"[bold red]{markup_escape(name) or 'ABORTED'}[/bold red]"),
+    )
 
 
 def _render_run_abort_from_trace(
@@ -696,8 +726,8 @@ def _maybe_prompt_for_live_key(
 
     stdout_console.print(
         Panel.fit(
-            f"[yellow]No API key configured for provider[/yellow] [bold]{settings.provider}[/bold] "
-            f"([cyan]{settings.api_key_env_var}[/cyan]).\n"
+            f"[yellow]No API key configured for provider[/yellow] [bold]{markup_escape(settings.provider)}[/bold] "
+            f"([cyan]{markup_escape(settings.api_key_env_var)}[/cyan]).\n"
             "Paste an API key below for [green]LIVE LLM[/green] remediation, "
             "or press [bold]Enter[/bold] to continue in [cyan]SCRIPTED PLANNER[/cyan] offline mode.\n"
             "[dim]Tip: run `nullforge setup` anytime to configure OpenAI, Gemini, Groq, OpenRouter, or Ollama.[/dim]",
@@ -705,17 +735,29 @@ def _maybe_prompt_for_live_key(
             border_style="cyan",
         )
     )
-    try:
-        entered = typer.prompt(
-            f"{settings.api_key_env_var} (Enter for offline SCRIPTED PLANNER)",
-            default="",
-            hide_input=True,
-            show_default=False,
-        ).strip()
-    except (EOFError, KeyboardInterrupt, typer.Abort):
-        return settings, None
+    entered = ""
+    for _attempt in range(3):
+        try:
+            raw_entered = typer.prompt(
+                f"{settings.api_key_env_var} (Enter for offline SCRIPTED PLANNER)",
+                default="",
+                hide_input=True,
+                show_default=False,
+            )
+        except (EOFError, KeyboardInterrupt, typer.Abort):
+            return settings, None
 
-    if not entered:
+        cleaned = clean_placeholder_value(raw_entered)
+        if not cleaned:
+            return settings, None
+        try:
+            entered = sanitize_and_validate_api_key(cleaned)
+            break
+        except ValueError as exc:
+            stderr_console.print(
+                f"[bold red]Invalid API key:[/bold red] {markup_escape(str(exc))}"
+            )
+    else:
         return settings, None
 
     try:
@@ -727,7 +769,9 @@ def _maybe_prompt_for_live_key(
                 },
                 env_file=env_file,
             )
-            stdout_console.print(f"[green]Saved configuration to[/green] {saved_path}")
+            stdout_console.print(
+                f"[green]Saved configuration to[/green] {markup_escape(str(saved_path))}"
+            )
     except (EOFError, KeyboardInterrupt, typer.Abort):
         pass
 
@@ -932,7 +976,10 @@ def run_command(
             diff_before=diffs.get("before"),
             diff_after=diffs.get("after"),
         )
-        _render_run_abort_from_trace(trace_file, planner_mode=planner_mode)
+        if result_sink:
+            _render_run_result(result_sink[0], trace_file, planner_mode=planner_mode)
+        else:
+            _render_run_abort_from_trace(trace_file, planner_mode=planner_mode)
         code = exc.code if isinstance(exc.code, int) and exc.code != 0 else 1
         raise typer.Exit(code=code) from exc
 
@@ -1040,6 +1087,7 @@ def _run_json_demo(
     result_sink: list[AgentLoopResult] = []
     worker_err: list[Exception] = []
     events: queue.Queue[dict[str, Any]] = queue.Queue()
+    kill_controller = RunKillController()
     target_path = Path(payload["fixture_path"]).resolve()
 
     def _worker() -> None:
@@ -1051,6 +1099,7 @@ def _run_json_demo(
                 offline=offline,
                 telemetry_callback=events.put,
                 result_sink=result_sink,
+                kill_controller=kill_controller,
                 **(agent_options or {}),
             )
         except SystemExit:
@@ -1059,8 +1108,9 @@ def _run_json_demo(
             worker_err.append(exc)
 
     worker = threading.Thread(target=_worker, name="nullforge-agent-worker", daemon=True)
-    worker.start()
-    worker.join()
+    with _install_kill_signal_handlers(kill_controller):
+        worker.start()
+        worker.join()
 
     collected: list[dict[str, Any]] = []
     diff_before: str | None = None
@@ -1352,6 +1402,16 @@ def kill_command(
     ] = False,
 ) -> None:
     """Trigger the NullForge Kill Switch on an active run by ID."""
+    normalized_reason = reason.strip()
+    if normalized_reason not in ALLOWED_TERMINATION_REASONS:
+        allowed_str = ", ".join(sorted(ALLOWED_TERMINATION_REASONS))
+        _render_cli_error(
+            title="Invalid Termination Reason",
+            reason=f"Unsupported --reason {reason!r}. Allowed values: {allowed_str}.",
+            usage="Usage: nullforge kill <run_id> --reason KILLED_BY_OPERATOR",
+        )
+        raise typer.Exit(code=2)
+
     target_ids: list[str] = []
     if all_runs:
         target_ids = [
@@ -1372,7 +1432,7 @@ def kill_command(
         raise typer.Exit(code=1)
 
     outcomes = [
-        trigger_kill_by_run_id(rid, reason=reason, runs_dir=runs_dir)
+        trigger_kill_by_run_id(rid, reason=normalized_reason, runs_dir=runs_dir)
         for rid in target_ids
     ]
     if json_output:
@@ -1399,7 +1459,7 @@ def kill_command(
             if o.found:
                 stdout_console.print(
                     Panel(
-                        f"[bold red]{o.reason}[/bold red] | run_id={o.run_id} | "
+                        f"[bold red]{markup_escape(o.reason)}[/bold red] | run_id={markup_escape(o.run_id)} | "
                         f"halted={o.halted_in_ms}ms | chain_sealed={o.hash_chain_sealed}",
                         title="NullForge Kill Switch Triggered",
                         border_style="red",
@@ -1407,7 +1467,11 @@ def kill_command(
                 )
             else:
                 stderr_console.print(
-                    Panel(o.detail, title="NullForge Kill Target Not Found", border_style="red")
+                    Panel(
+                        markup_escape(o.detail),
+                        title="NullForge Kill Target Not Found",
+                        border_style="red",
+                    )
                 )
 
     if not outcomes or any(not o.found for o in outcomes):
@@ -1451,7 +1515,7 @@ def export_command(
 
     stdout_console.print(
         Panel(
-            f"[bold green]EXPORTED[/bold green] ({fmt.upper()}) -> [cyan]{written}[/cyan]",
+            f"[bold green]EXPORTED[/bold green] ({markup_escape(fmt.upper())}) -> [cyan]{markup_escape(str(written))}[/cyan]",
             title="NullForge Report Export",
             border_style="green",
         )
@@ -1468,6 +1532,13 @@ def verify_command(
         Path | None,
         typer.Option("--checkpoint", help="Optional HMAC checkpoint JSON file."),
     ] = None,
+    checkpoint_key_env: Annotated[
+        str | None,
+        typer.Option(
+            "--checkpoint-key-env",
+            help="Environment variable holding the HMAC checkpoint verification key.",
+        ),
+    ] = None,
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Emit machine-readable verification result."),
@@ -1483,14 +1554,70 @@ def verify_command(
         else:
             _render_cli_error(
                 title="Trace File Not Found",
-                reason=f"Trace file does not exist: {trace_path}",
+                reason=f"Trace file does not exist or is not a file: {trace_path}",
                 usage="Usage: nullforge verify trace.jsonl",
             )
         raise typer.Exit(code=1)
 
-    vr = verify_audit_log(resolved, checkpoint_path=checkpoint, allow_empty=False)
-    model = build_report_model(resolved)
-    hc = model["hash_chain"]
+    if checkpoint is not None and checkpoint.resolve().is_dir():
+        msg = f"Checkpoint path must be a file, not a directory: {checkpoint}"
+        if json_output:
+            sys.stdout.write(json.dumps({"valid": False, "error": msg}) + "\n")
+        else:
+            _render_cli_error(
+                title="Invalid Checkpoint Path",
+                reason=msg,
+                usage="Usage: nullforge verify trace.jsonl --checkpoint /path/to/checkpoint.json",
+            )
+        raise typer.Exit(code=1)
+
+    hmac_key: str | None = None
+    hmac_key_env_var: str | None = None
+    if checkpoint_key_env is not None:
+        env_name = checkpoint_key_env.strip()
+        if not _ENV_KEY_VAR_RE.match(env_name):
+            msg = f"Invalid checkpoint key environment variable name: {checkpoint_key_env!r}"
+            if json_output:
+                sys.stdout.write(json.dumps({"valid": False, "error": msg}) + "\n")
+            else:
+                _render_cli_error(
+                    title="Invalid Checkpoint Key Env Var",
+                    reason=msg,
+                    usage="Usage: nullforge verify trace.jsonl --checkpoint cp.json --checkpoint-key-env NULLFORGE_CP_KEY",
+                )
+            raise typer.Exit(code=2)
+        env_val = os.environ.get(env_name, "")
+        if env_val:
+            hmac_key = env_val
+        else:
+            hmac_key_env_var = env_name
+
+    vr = verify_audit_log(
+        resolved,
+        checkpoint_path=checkpoint,
+        checkpoint_hmac_key=hmac_key,
+        checkpoint_hmac_key_env_var=hmac_key_env_var,
+        allow_empty=False,
+    )
+
+    first_record_hash = ""
+    tail_record_hash = ""
+    try:
+        for raw_line in resolved.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                rh = str(obj.get("record_hash") or "")
+                if not first_record_hash:
+                    first_record_hash = rh
+                tail_record_hash = rh
+    except OSError:
+        pass
 
     if json_output:
         sys.stdout.write(
@@ -1499,8 +1626,8 @@ def verify_command(
                     "valid": vr.valid,
                     "record_count": vr.record_count,
                     "execution_ids": list(vr.execution_ids),
-                    "root_hash": hc["first_record_hash"],
-                    "tail_hash": hc["tail_record_hash"],
+                    "root_hash": first_record_hash,
+                    "tail_hash": tail_record_hash,
                     "checkpoint_status": vr.checkpoint_status,
                     "broken_line": vr.broken_line,
                     "error": vr.error,
@@ -1510,12 +1637,13 @@ def verify_command(
             + "\n"
         )
     elif vr.valid:
+        runs_display = markup_escape(", ".join(vr.execution_ids) or "(none)")
         stdout_console.print(
             Panel(
                 f"[bold green]VERIFIED[/bold green] | Records: {vr.record_count} | "
-                f"Runs: {', '.join(vr.execution_ids) or '(none)'}\n"
-                f"Root Hash: [cyan]{hc['first_record_hash']}[/cyan]\n"
-                f"Tail Hash: [cyan]{hc['tail_record_hash']}[/cyan]",
+                f"Runs: {runs_display}\n"
+                f"Root Hash: [cyan]{markup_escape(first_record_hash)}[/cyan]\n"
+                f"Tail Hash: [cyan]{markup_escape(tail_record_hash)}[/cyan]",
                 title="NullForge Audit Seal",
                 border_style="green",
             )
@@ -1523,7 +1651,8 @@ def verify_command(
     else:
         stderr_console.print(
             Panel(
-                f"[bold red]CHAIN BROKEN[/bold red] at line {vr.broken_line}: {vr.error}",
+                f"[bold red]CHAIN BROKEN[/bold red] at line {vr.broken_line}: "
+                f"{markup_escape(str(vr.error or 'verification failed'))}",
                 title="NullForge Audit Seal Failure",
                 border_style="red",
             )
@@ -1543,12 +1672,27 @@ def replay_command(
         float,
         typer.Option("--speed", help="Replay speed multiplier (e.g. 1.0, 2.0, 4.0)."),
     ] = 2.0,
+    execution_id: Annotated[
+        str | None,
+        typer.Option(
+            "--execution-id",
+            help="Replay only events for this execution ID (defaults to latest run).",
+        ),
+    ] = None,
     plain: Annotated[
         bool,
         typer.Option("--plain", help="Stream replay directly to Rich console instead of Textual TUI."),
     ] = False,
 ) -> None:
     """Replay a recorded NullForge trace.jsonl through the terminal dashboard."""
+    if not math.isfinite(speed) or speed <= 0:
+        _render_cli_error(
+            title="Invalid Replay Speed",
+            reason=f"--speed must be a positive finite number, got {speed!r}.",
+            usage="Usage: nullforge replay trace.jsonl --speed 2.0",
+        )
+        raise typer.Exit(code=2)
+
     resolved = trace_path.resolve()
     if not resolved.exists() or not resolved.is_file():
         _render_cli_error(
@@ -1576,6 +1720,28 @@ def replay_command(
         )
         raise typer.Exit(code=1)
 
+    if execution_id is not None:
+        target_eid = execution_id.strip()
+        records = [r for r in records if r.get("execution_id") == target_eid]
+        if not records:
+            _render_cli_error(
+                title="Execution ID Not Found",
+                reason=f"No telemetry records found for execution_id={target_eid!r} in {trace_path}.",
+                usage="Omit --execution-id to replay the latest run in the trace.",
+            )
+            raise typer.Exit(code=1)
+    else:
+        latest_eid = next(
+            (
+                r["execution_id"]
+                for r in reversed(records)
+                if isinstance(r.get("execution_id"), str) and r["execution_id"]
+            ),
+            None,
+        )
+        if latest_eid is not None:
+            records = [r for r in records if r.get("execution_id") == latest_eid]
+
     if not plain and stdout_console.is_terminal:
         try:
             from nullforge.tui import run_demo_tui  # noqa: PLC0415
@@ -1597,17 +1763,17 @@ def replay_command(
         except ImportError:
             pass
 
-    table = Table(title=f"NullForge Trace Replay ({resolved.name})", expand=True)
+    table = Table(title=f"NullForge Trace Replay ({markup_escape(resolved.name)})", expand=True)
     table.add_column("Time", style="cyan", no_wrap=True)
     table.add_column("State", style="magenta", no_wrap=True)
     table.add_column("Event", style="yellow", no_wrap=True)
     table.add_column("Detail", style="white")
     for ev in records:
         table.add_row(
-            str(ev.get("timestamp", ""))[11:19] or "-",
-            str(ev.get("state", "-")),
-            str(ev.get("event_type", "-")),
-            str(ev.get("content", ""))[:140],
+            Text(str(ev.get("timestamp", ""))[11:19] or "-"),
+            Text(str(ev.get("state", "-"))),
+            Text(str(ev.get("event_type", "-"))),
+            Text(str(ev.get("content", ""))[:140]),
         )
     stdout_console.print(table)
 
@@ -1632,8 +1798,17 @@ def pr_scan_command(
     ] = None,
 ) -> None:
     """Scan PR diffs or descriptions via AirlockSanitizer and emit MD/SARIF/JSON output."""
+    norm_fmt = fmt.strip().lower()
+    if norm_fmt not in {"md", "sarif", "json"}:
+        _render_cli_error(
+            title="Invalid Output Format",
+            reason=f"Unsupported --format {fmt!r}. Choose from: md, sarif, json.",
+            usage="Usage: nullforge pr-scan --diff-file pr.diff --format md|sarif|json",
+        )
+        raise typer.Exit(code=2)
+
     if diff_file is not None:
-        if not diff_file.exists():
+        if not diff_file.exists() or not diff_file.is_file():
             _render_cli_error(
                 title="Diff File Not Found",
                 reason=f"Cannot read diff file: {diff_file}",
@@ -1642,24 +1817,24 @@ def pr_scan_command(
             raise typer.Exit(code=2)
         diff_text = diff_file.read_text(encoding="utf-8", errors="replace")
         source_label = str(diff_file)
-    elif base:
-        proc = subprocess.run(
-            ["git", "diff", f"{base}...HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        diff_text = proc.stdout
-        source_label = f"git diff {base}...HEAD"
     else:
+        git_args = ["git", "diff", f"{base}...HEAD"] if base else ["git", "diff", "HEAD"]
         proc = subprocess.run(
-            ["git", "diff", "HEAD"],
+            git_args,
             capture_output=True,
             text=True,
             check=False,
         )
+        if proc.returncode != 0:
+            err_detail = proc.stderr.strip() or f"git diff exited with code {proc.returncode}"
+            _render_cli_error(
+                title="Git Diff Failed",
+                reason=err_detail,
+                usage="Run inside a git repository with a valid ref, or pass --diff-file <path>.",
+            )
+            raise typer.Exit(code=2)
         diff_text = proc.stdout
-        source_label = "git diff HEAD"
+        source_label = f"git diff {base}...HEAD" if base else "git diff HEAD"
 
     sanitizer = AirlockSanitizer()
     blocked = False
@@ -1671,7 +1846,6 @@ def pr_scan_command(
         blocked = True
         threats = list(exc.details.get("threats_detected") or [])
 
-    norm_fmt = fmt.strip().lower()
     if norm_fmt == "sarif":
         sarif_results = [
             {
@@ -1688,7 +1862,20 @@ def pr_scan_command(
                 "version": "2.1.0",
                 "runs": [
                     {
-                        "tool": {"driver": {"name": "NullForge PR Airlock"}},
+                        "tool": {
+                            "driver": {
+                                "name": "NullForge PR Airlock",
+                                "rules": [
+                                    {
+                                        "id": "NF-PR-INJECTION",
+                                        "name": "PullRequestPromptInjection",
+                                        "shortDescription": {
+                                            "text": "Adversarial prompt injection or secret-exfiltration directive detected in PR diff/description"
+                                        },
+                                    }
+                                ],
+                            }
+                        },
                         "results": sarif_results,
                     }
                 ],
@@ -1734,6 +1921,64 @@ def mcp_command() -> None:
     mcp_main()
 
 
+def _probe_llm_connection(
+    *,
+    model: str,
+    base_url: str,
+    api_key_env_var: str,
+    api_key: str,
+    allow_local_http: bool,
+    requires_api_key: bool,
+) -> dict[str, Any]:
+    """Run ``OpenAICompatibleLLMClient.test_connection()`` safely with secret redaction."""
+    extra_secrets = (api_key,) if api_key else ()
+    try:
+        cfg = LLMConfig(
+            model=model,
+            base_url=base_url,
+            api_key_env_var=api_key_env_var,
+            api_key_override=api_key or None,
+            allow_local_http_dev=allow_local_http,
+            require_api_key=requires_api_key,
+        )
+        client = OpenAICompatibleLLMClient(cfg)
+        res = client.test_connection()
+        res["message"] = redact_api_secrets(str(res.get("message") or ""), extra_secrets=extra_secrets)
+        return res
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "status_code": getattr(exc, "status_code", None),
+            "model": model,
+            "message": redact_api_secrets(str(exc), extra_secrets=extra_secrets),
+        }
+
+
+def _print_connection_test_result(conn_res: dict[str, Any]) -> None:
+    """Render masked pass/fail diagnostics for an endpoint connection probe."""
+    ok = bool(conn_res.get("ok"))
+    status_code = conn_res.get("status_code")
+    model_name = markup_escape(str(conn_res.get("model") or ""))
+    msg = markup_escape(str(conn_res.get("message") or ""))
+    code_note = f" (HTTP {status_code})" if status_code is not None else ""
+    if ok:
+        stdout_console.print(
+            Panel(
+                f"[bold green]CONNECTION OK[/bold green]{code_note} | model={model_name} | reply: {msg}",
+                title="NullForge Endpoint Probe",
+                border_style="green",
+            )
+        )
+    else:
+        stderr_console.print(
+            Panel(
+                f"[bold red]CONNECTION FAILED[/bold red]{code_note} | model={model_name} | {msg}",
+                title="NullForge Endpoint Probe",
+                border_style="red",
+            )
+        )
+
+
 def _configure_environment(
     *,
     provider: str | None,
@@ -1743,35 +1988,37 @@ def _configure_environment(
     api_key_env_var: str | None,
     env_file: Path | None,
     non_interactive: bool,
+    test_endpoint: bool = False,
 ) -> None:
     """Configure LLM provider, endpoint URL, model, and masked API key into `.env`."""
     load_env_file(env_file)
     available = ", ".join(PROVIDER_PRESETS.keys())
 
+    raw_provider = clean_placeholder_value(provider)
+    env_provider = clean_placeholder_value(os.environ.get("NULLFORGE_PROVIDER")) or "openai"
+
     if non_interactive:
-        chosen_provider = (
-            provider or os.environ.get("NULLFORGE_PROVIDER", "openai")
-        ).strip().lower()
+        chosen_provider = (raw_provider or env_provider).lower()
     else:
-        default_provider = (
-            provider or os.environ.get("NULLFORGE_PROVIDER", "openai")
-        ).strip().lower()
+        default_provider = (raw_provider or env_provider).lower()
         if default_provider not in PROVIDER_PRESETS:
             default_provider = "openai"
         stdout_console.print(
             Panel.fit(
-                f"Available providers: [cyan]{available}[/cyan]\n"
+                f"Available providers: [cyan]{markup_escape(available)}[/cyan]\n"
                 "[dim]Keys are written atomically to `.env` on the trusted host "
                 "(blocked inside Zero-Trust sandboxes).[/dim]",
                 title="NullForge Setup",
                 border_style="cyan",
             )
         )
-        chosen_provider = (
-            provider
-            if provider is not None
-            else typer.prompt("Provider", default=default_provider)
-        ).strip().lower()
+        if provider is not None:
+            chosen_provider = (raw_provider or default_provider).lower()
+        else:
+            chosen_provider = (
+                clean_placeholder_value(typer.prompt("Provider", default=default_provider))
+                or default_provider
+            ).lower()
 
     if chosen_provider not in PROVIDER_PRESETS:
         _render_cli_error(
@@ -1782,25 +2029,25 @@ def _configure_environment(
         raise typer.Exit(code=2)
 
     preset = PROVIDER_PRESETS[chosen_provider]
-    chosen_model = (
-        model
-        if model is not None
-        else (
-            preset.default_model
-            if non_interactive
-            else typer.prompt("Model", default=preset.default_model)
+    if model is not None:
+        chosen_model = clean_placeholder_value(model) or preset.default_model
+    elif non_interactive:
+        chosen_model = preset.default_model
+    else:
+        chosen_model = (
+            clean_placeholder_value(typer.prompt("Model", default=preset.default_model))
+            or preset.default_model
         )
-    ).strip() or preset.default_model
 
-    chosen_base_url = (
-        base_url
-        if base_url is not None
-        else (
-            preset.base_url
-            if non_interactive
-            else typer.prompt("API Base URL", default=preset.base_url)
+    if base_url is not None:
+        chosen_base_url = clean_placeholder_value(base_url) or preset.base_url
+    elif non_interactive:
+        chosen_base_url = preset.base_url
+    else:
+        chosen_base_url = (
+            clean_placeholder_value(typer.prompt("API Base URL", default=preset.base_url))
+            or preset.base_url
         )
-    ).strip() or preset.base_url
 
     try:
         validated_url = validate_llm_endpoint_url(
@@ -1815,21 +2062,53 @@ def _configure_environment(
         )
         raise typer.Exit(code=2) from exc
 
-    chosen_key_env = (api_key_env_var or preset.api_key_env_var).strip() or preset.api_key_env_var
-    chosen_key = api_key.strip() if api_key is not None else ""
-    if api_key is None and not non_interactive and preset.requires_api_key:
+    chosen_key_env = clean_placeholder_value(api_key_env_var) or preset.api_key_env_var
+    if not _ENV_KEY_VAR_RE.match(chosen_key_env):
+        _render_cli_error(
+            title="Invalid API Key Env Var",
+            reason=f"Environment variable name {chosen_key_env!r} must match ^[A-Za-z_][A-Za-z0-9_]*$.",
+            usage="Example: --api-key-env OPENAI_API_KEY",
+        )
+        raise typer.Exit(code=2)
+
+    chosen_key = ""
+    if api_key is not None:
+        cleaned_key = clean_placeholder_value(api_key)
+        if cleaned_key:
+            try:
+                chosen_key = sanitize_and_validate_api_key(cleaned_key)
+            except ValueError as exc:
+                _render_cli_error(
+                    title="Invalid API Key",
+                    reason=str(exc),
+                    usage="Provide a single valid ASCII API key without whitespace.",
+                )
+                raise typer.Exit(code=2) from exc
+    elif not non_interactive and preset.requires_api_key:
         existing_set = bool(os.environ.get(chosen_key_env, "").strip())
         prompt_label = (
             f"{chosen_key_env} (Enter to keep existing)"
             if existing_set
             else f"{chosen_key_env} (hidden, Enter to skip)"
         )
-        chosen_key = typer.prompt(
-            prompt_label,
-            default="",
-            hide_input=True,
-            show_default=False,
-        ).strip()
+        while True:
+            raw_key = typer.prompt(
+                prompt_label,
+                default="",
+                hide_input=True,
+                show_default=False,
+            )
+            cleaned_key = clean_placeholder_value(raw_key)
+            if not cleaned_key:
+                chosen_key = ""
+                break
+            try:
+                chosen_key = sanitize_and_validate_api_key(cleaned_key)
+                break
+            except ValueError as exc:
+                stderr_console.print(
+                    f"[bold red]Invalid API key:[/bold red] {markup_escape(str(exc))}"
+                )
 
     updates: dict[str, str] = {
         "NULLFORGE_PROVIDER": chosen_provider,
@@ -1842,22 +2121,64 @@ def _configure_environment(
 
     written_path = write_env_file(updates, env_file=env_file)
 
-    key_configured = bool(chosen_key or os.environ.get(chosen_key_env, "").strip())
+    effective_key = chosen_key or clean_placeholder_value(os.environ.get(chosen_key_env, ""))
     key_summary = (
         "Not required (local loopback)"
         if not preset.requires_api_key
-        else ("[MASKED] configured" if key_configured else "Not set (offline SCRIPTED PLANNER active)")
+        else (
+            format_masked_key_preview(effective_key)
+            if effective_key
+            else "Not set (offline SCRIPTED PLANNER active)"
+        )
     )
     summary_table = Table(title="NullForge Configuration Saved", expand=True)
     summary_table.add_column("Setting", style="cyan", no_wrap=True)
     summary_table.add_column("Value", style="white")
-    summary_table.add_row("Env File", str(written_path))
-    summary_table.add_row("Provider", f"{preset.display_name} ({chosen_provider})")
-    summary_table.add_row("Model", chosen_model)
-    summary_table.add_row("Base URL", validated_url)
-    summary_table.add_row("API Key Env Var", chosen_key_env)
-    summary_table.add_row("API Key Status", key_summary)
+    summary_table.add_row("Env File", Text(str(written_path)))
+    summary_table.add_row("Provider", Text(f"{preset.display_name} ({chosen_provider})"))
+    summary_table.add_row("Model", Text(chosen_model))
+    summary_table.add_row("Base URL", Text(validated_url))
+    summary_table.add_row("API Key Env Var", Text(chosen_key_env))
+    summary_table.add_row("API Key Status", Text(key_summary))
     stdout_console.print(summary_table)
+
+    live_configured = (not preset.requires_api_key) or bool(effective_key)
+    should_test = test_endpoint
+    if (
+        not should_test
+        and not non_interactive
+        and live_configured
+        and os.environ.get("NULLFORGE_NO_PROMPT", "").strip() != "1"
+        and sys.stdin.isatty()
+        and stdout_console.is_terminal
+    ):
+        try:
+            should_test = typer.confirm("Test endpoint connection now?", default=False)
+        except (EOFError, KeyboardInterrupt, typer.Abort):
+            should_test = False
+
+    if should_test:
+        if not live_configured:
+            _print_connection_test_result(
+                {
+                    "ok": False,
+                    "status_code": None,
+                    "model": chosen_model,
+                    "message": f"Skipped: {chosen_key_env} is not set.",
+                }
+            )
+            raise typer.Exit(code=1)
+        conn_res = _probe_llm_connection(
+            model=chosen_model,
+            base_url=validated_url,
+            api_key_env_var=chosen_key_env,
+            api_key=effective_key,
+            allow_local_http=preset.allow_local_http or validated_url.startswith("http://"),
+            requires_api_key=preset.requires_api_key,
+        )
+        _print_connection_test_result(conn_res)
+        if not conn_res.get("ok"):
+            raise typer.Exit(code=1)
 
 
 @app.command("setup")
@@ -1890,6 +2211,10 @@ def setup_command(
         bool,
         typer.Option("--non-interactive", help="Skip interactive prompts and apply flags/defaults directly."),
     ] = False,
+    test: Annotated[
+        bool,
+        typer.Option("--test/--no-test", help="Probe configured LLM endpoint after saving."),
+    ] = False,
 ) -> None:
     """Interactive setup wizard for LLM provider, model, endpoint, and `.env` API key."""
     _configure_environment(
@@ -1900,6 +2225,7 @@ def setup_command(
         api_key_env_var=api_key_env,
         env_file=env_file,
         non_interactive=non_interactive,
+        test_endpoint=test,
     )
 
 
@@ -1933,6 +2259,10 @@ def init_command(
         bool,
         typer.Option("--non-interactive", help="Skip interactive prompts and apply flags/defaults directly."),
     ] = False,
+    test: Annotated[
+        bool,
+        typer.Option("--test/--no-test", help="Probe configured LLM endpoint after saving."),
+    ] = False,
 ) -> None:
     """Alias for ``nullforge setup``."""
     _configure_environment(
@@ -1943,6 +2273,7 @@ def init_command(
         api_key_env_var=api_key_env,
         env_file=env_file,
         non_interactive=non_interactive,
+        test_endpoint=test,
     )
 
 
@@ -1972,6 +2303,10 @@ def doctor_command(
         Path | None,
         typer.Option("--env-file", help="Load a specific .env file before running diagnostics."),
     ] = None,
+    test: Annotated[
+        bool,
+        typer.Option("--test/--no-test", help="Probe configured LLM endpoint connectivity."),
+    ] = False,
 ) -> None:
     """Check Python version, packages, container runtimes, LLM config, fixtures, and TTY."""
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
@@ -2015,6 +2350,24 @@ def doctor_command(
     )
     api_key_set = bool(settings.api_key)
     live_ready = settings.live_llm_ready
+    conn_test: dict[str, Any] | None = None
+    if test:
+        if live_ready:
+            conn_test = _probe_llm_connection(
+                model=settings.model,
+                base_url=settings.base_url,
+                api_key_env_var=settings.api_key_env_var,
+                api_key=settings.api_key,
+                allow_local_http=settings.allow_local_http,
+                requires_api_key=settings.requires_api_key,
+            )
+        else:
+            conn_test = {
+                "ok": False,
+                "status_code": None,
+                "model": settings.model,
+                "message": f"Skipped: {settings.api_key_env_var} is not configured.",
+            }
 
     root = _resolve_project_root()
     fixtures_dir = root / "fixtures"
@@ -2025,6 +2378,7 @@ def doctor_command(
     )
 
     core_ok = py_ok and all(info["ok"] for info in pkg_checks.values()) and policy_status == "OK"
+    overall_ok = core_ok and (conn_test is None or bool(conn_test.get("ok")))
     report = {
         "core_ready": core_ok,
         "python": {"version": py_ver, "ok": py_ok},
@@ -2042,6 +2396,7 @@ def doctor_command(
             "model": settings.model,
             "base_url": settings.base_url,
             "env_file": settings.env_file,
+            **({"connection_test": conn_test} if conn_test is not None else {}),
         },
         "policy": {"status": policy_status, "source": policy_path},
         "fixtures": fixtures,
@@ -2061,20 +2416,20 @@ def doctor_command(
         table.add_column("Status", style="bold", no_wrap=True)
         table.add_column("Detail", style="white")
 
-        table.add_row("Python >= 3.11", "[green]OK[/green]" if py_ok else "[red]FAIL[/red]", py_ver)
+        table.add_row("Python >= 3.11", "[green]OK[/green]" if py_ok else "[red]FAIL[/red]", Text(py_ver))
         for mod, info in pkg_checks.items():
             table.add_row(
                 f"pkg:{mod}",
                 "[green]OK[/green]" if info["ok"] else "[red]MISSING[/red]",
-                str(info["version"] or "not installed"),
+                Text(str(info["version"] or "not installed")),
             )
         for bname, bpath in bins.items():
             status = "[green]FOUND[/green]" if bpath else "[yellow]MISSING[/yellow]"
-            table.add_row(f"bin:{bname}", status, bpath or "(not in PATH)")
+            table.add_row(f"bin:{bname}", status, Text(bpath or "(not in PATH)"))
         sb_badge = (
             "[yellow]WEAK ISOLATION[/yellow]" if runtime_info["weak_isolation"] else "[green]HARDENED[/green]"
         )
-        table.add_row("Sandbox Mode", sb_badge, str(runtime_info["label"]))
+        table.add_row("Sandbox Mode", sb_badge, Text(str(runtime_info["label"])))
         if live_ready:
             llm_detail = (
                 f"{settings.provider} | model={settings.model} | "
@@ -2088,26 +2443,35 @@ def doctor_command(
         table.add_row(
             "Planner Mode",
             "[green]LIVE LLM[/green]" if live_ready else "[yellow]OFFLINE SCRIPTED[/yellow]",
-            llm_detail,
+            Text(llm_detail),
         )
+        if conn_test is not None:
+            ct_ok = bool(conn_test.get("ok"))
+            ct_code = conn_test.get("status_code")
+            ct_prefix = f"HTTP {ct_code} | " if ct_code is not None else ""
+            table.add_row(
+                "LLM Endpoint Probe",
+                "[green]OK[/green]" if ct_ok else "[red]FAIL[/red]",
+                Text(f"{ct_prefix}{conn_test.get('message', '')}"),
+            )
         table.add_row(
             "Env File (.env)",
             "[green]FOUND[/green]" if settings.env_file else "[dim]NONE[/dim]",
-            settings.env_file or "(none loaded; run `nullforge setup` to create)",
+            Text(settings.env_file or "(none loaded; run `nullforge setup` to create)"),
         )
         table.add_row(
             "Policy (nullforge.yml)",
             "[green]OK[/green]" if policy_status == "OK" else "[red]ERROR[/red]",
-            str(policy_path or policy_status),
+            Text(str(policy_path or policy_status)),
         )
         table.add_row(
             "Fixtures",
             "[green]OK[/green]" if fixtures else "[red]NONE[/red]",
-            f"{len(fixtures)} bundled: {', '.join(fixtures)}",
+            Text(f"{len(fixtures)} bundled: {', '.join(fixtures)}"),
         )
         stdout_console.print(table)
 
-    if not core_ok:
+    if not overall_ok:
         raise typer.Exit(code=1)
 
 

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
+from rich import box
 from rich.console import Console, Group
 from rich.layout import Layout
 from rich.live import Live
@@ -175,6 +176,14 @@ class TraceTailer:
         )
 
 
+def _should_use_ascii_box(console: Console) -> bool:
+    """Return True when Rich panels should use ASCII box borders."""
+    ascii_env = os.environ.get("NULLFORGE_ASCII", "").strip().lower()
+    return ascii_env in {"1", "true", "yes"} or bool(
+        getattr(console, "legacy_windows", False)
+    )
+
+
 def _format_timestamp(raw_ts: str) -> str:
     """Format an ISO-8601 timestamp concisely for terminal display."""
     if not raw_ts:
@@ -265,6 +274,7 @@ class NullForgeDashboard:
         height = max(14, console.size.height)
         panel_width = max(20, (width // 2) - 4)
         panel_height = max(4, height - 8)
+        panel_box = box.ASCII if _should_use_ascii_box(console) else box.ROUNDED
 
         layout = Layout(name="root")
         layout.split_column(
@@ -277,7 +287,7 @@ class NullForgeDashboard:
             Layout(name="execution", ratio=1),
         )
 
-        layout["header"].update(self._build_header())
+        layout["header"].update(self._build_header(panel_box=panel_box))
         layout["reasoning"].update(
             self._build_event_panel(
                 title="Agent Reasoning",
@@ -288,6 +298,7 @@ class NullForgeDashboard:
                 console=console,
                 inner_width=panel_width,
                 inner_height=panel_height,
+                panel_box=panel_box,
             )
         )
         layout["execution"].update(
@@ -300,16 +311,17 @@ class NullForgeDashboard:
                 console=console,
                 inner_width=panel_width,
                 inner_height=panel_height,
+                panel_box=panel_box,
             )
         )
-        layout["footer"].update(self._build_footer())
+        layout["footer"].update(self._build_footer(panel_box=panel_box))
         return layout
 
-    def _build_header(self) -> Panel:
+    def _build_header(self, *, panel_box: box.Box = box.ROUNDED) -> Panel:
         """Render the top status bar."""
         grid = Table.grid(expand=True)
-        grid.add_column(justify="left", ratio=2)
-        grid.add_column(justify="right", ratio=1)
+        grid.add_column(justify="left", ratio=2, no_wrap=True, overflow="ellipsis")
+        grid.add_column(justify="right", ratio=1, no_wrap=True, overflow="ellipsis")
 
         title = Text("NULLFORGE // AUTONOMOUS RED-TEAM TELEMETRY", style="bold white")
         if self.tripwire_active:
@@ -322,28 +334,42 @@ class NullForgeDashboard:
         badge.append(f"| {self.trace_path}", style="dim white")
 
         grid.add_row(title, badge)
-        return Panel(grid, style="bold red" if self.tripwire_active else "cyan")
+        return Panel(
+            grid,
+            box=panel_box,
+            style="bold red" if self.tripwire_active else "cyan",
+        )
 
-    def _build_footer(self) -> Panel:
-        """Render bottom counters and controls."""
+    def _build_footer(self, *, panel_box: box.Box = box.ROUNDED) -> Panel:
+        """Render bottom counters and controls without wrapping on 80-col terminals."""
+        grid = Table.grid(expand=True)
+        grid.add_column(justify="left", ratio=1, no_wrap=True, overflow="ellipsis")
+        grid.add_column(justify="right", no_wrap=True, overflow="ellipsis")
+
         stats = Text()
         stats.append("Status: ", style="dim")
         stats.append(
             self.status_note,
             style="bold red" if self.tripwire_active else "white",
         )
-        stats.append("  |  Thoughts: ", style="dim")
+        stats.append(" | Thoughts: ", style="dim")
         stats.append(str(len(self.thoughts)), style="bold cyan")
-        stats.append("  |  Executions: ", style="dim")
+        stats.append(" | Exec: ", style="dim")
         stats.append(str(len(self.executions)), style="bold cyan")
-        stats.append("  |  Last Event: ", style="dim")
+        stats.append(" | Last: ", style="dim")
         stats.append(self.last_event_timestamp, style="white")
         if self.reset_count > 0:
-            stats.append(f"  |  Resets: {self.reset_count}", style="yellow")
+            stats.append(f" | Resets: {self.reset_count}", style="yellow")
         if self.parse_errors > 0:
-            stats.append(f"  |  Skipped Malformed: {self.parse_errors}", style="red")
-        stats.append("  |  Ctrl+C to exit", style="dim")
-        return Panel(stats, style="red" if self.tripwire_active else "dim cyan")
+            stats.append(f" | Skipped: {self.parse_errors}", style="red")
+
+        hint = Text("  Ctrl+C to exit", style="dim")
+        grid.add_row(stats, hint)
+        return Panel(
+            grid,
+            box=panel_box,
+            style="red" if self.tripwire_active else "dim cyan",
+        )
 
     @staticmethod
     def _build_event_panel(
@@ -355,6 +381,8 @@ class NullForgeDashboard:
         console: Console,
         inner_width: int,
         inner_height: int,
+        *,
+        panel_box: box.Box = box.ROUNDED,
     ) -> Panel:
         """Render the newest events that fit inside the visible panel height."""
         if not events:
@@ -364,6 +392,7 @@ class NullForgeDashboard:
                 title=title,
                 subtitle="0 events",
                 border_style=border_style,
+                box=panel_box,
             )
 
         selected_lines: list[Text] = []
@@ -401,6 +430,7 @@ class NullForgeDashboard:
             title=title,
             subtitle=f"{len(events)} events",
             border_style=border_style,
+            box=panel_box,
         )
 
 

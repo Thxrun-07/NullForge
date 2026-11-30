@@ -15,8 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from rich.console import Group
 from rich.markup import escape as markup_escape
-from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 from textual import events
@@ -28,6 +28,7 @@ from textual.widgets import Static
 
 from nullforge.agent.agent_loop import AgentLoopResult, RemediationStatus, run_agent_loop
 from nullforge.agent.kill_switch import RunKillController
+from nullforge.agent.llm_client import redact_api_secrets
 from nullforge.agent.logger import verify_audit_log
 from nullforge.cli import map_demo_exit_code
 from nullforge.config import DEFAULT_TIME_BUDGET_SECONDS, DEFAULT_TOKEN_BUDGET
@@ -94,6 +95,88 @@ class GlyphSet:
         return "(*)" if self.ascii_only else "●"
 
 
+def _render_progress_bar(
+    used: float,
+    total: float,
+    *,
+    width: int = 8,
+    ascii_only: bool = False,
+) -> str:
+    """Render a compact visual block progress bar for token/time budgets."""
+    ratio = 0.0 if total <= 0 else max(0.0, min(1.0, float(used) / float(total)))
+    filled = round(ratio * width)
+    fill_ch = "#" if ascii_only else "█"
+    empty_ch = "." if ascii_only else "░"
+    return f"[{fill_ch * filled}{empty_ch * (width - filled)}]"
+
+
+def _compute_diff_delta(before: str, after: str) -> tuple[int, int]:
+    """Return ``(added_lines, removed_lines)`` for a before/after file snapshot."""
+    if not before and not after:
+        return 0, 0
+    before_lines = before.splitlines()
+    after_lines = after.splitlines()
+    matcher = difflib.SequenceMatcher(None, before_lines, after_lines)
+    added = 0
+    removed = 0
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag in {"replace", "delete"}:
+            removed += i2 - i1
+        if tag in {"replace", "insert"}:
+            added += j2 - j1
+    return added, removed
+
+
+def _strip_redundant_banner_prefix(text: str, *prefixes: str) -> str:
+    """Strip repeated diagnostic prefixes so banners never stutter."""
+    cleaned = text.strip()
+    changed = True
+    while changed and cleaned:
+        changed = False
+        upper = cleaned.upper()
+        for prefix in prefixes:
+            p_upper = prefix.upper()
+            if upper.startswith(p_upper):
+                cleaned = cleaned[len(prefix) :].lstrip(" :/-|")
+                changed = True
+                break
+    return cleaned
+
+
+def _diagnostic_next_step(error_message: str, final_status: str = "") -> str:
+    """Return a crisp, actionable operator remediation hint for an error."""
+    lower = error_message.lower()
+    if final_status == "RATE_LIMITED" or any(
+        tok in lower for tok in ("429", "rate limit", "quota", "too many requests")
+    ):
+        return (
+            "Next step: Wait for Retry-After window, switch provider/model, "
+            "or run with `--offline`."
+        )
+    if any(
+        tok in lower
+        for tok in ("401", "403", "unauthorized", "forbidden", "invalid api key", "authentication")
+    ):
+        return (
+            "Next step: Verify your API key and permissions via `nullforge setup` "
+            "(or run with `--offline`)."
+        )
+    if any(
+        tok in lower
+        for tok in ("400", "404", "not found", "invalid model", "bad request", "unsupported")
+    ):
+        return (
+            "Next step: Check `--model`, `--base-url`, and key format with "
+            "`nullforge doctor` or `nullforge setup`."
+        )
+    if any(tok in lower for tok in ("timeout", "timed out", "connection", "network", "tls", "ssl")):
+        return (
+            "Next step: Check endpoint connectivity/timeout in `nullforge.yml`, "
+            "or run with `--offline`."
+        )
+    return "Next step: Run `nullforge doctor` to inspect LLM config, or retry with `--offline`."
+
+
 @dataclass
 class TelemetryState:
     """Single source of truth for live and replayed TUI telemetry."""
@@ -132,6 +215,7 @@ class TelemetryState:
     paused: bool = False
     killed: bool = False
     tripwire_banner: str = ""
+    banner_kind: str = ""  # "" | "tripwire" | "rate_limit" | "error"
     completed: bool = False
     final_status: str = "RUNNING"
     termination_reason: str = ""
@@ -139,6 +223,7 @@ class TelemetryState:
     tests_passed: bool | None = None
     exit_code: int = 0
     error_message: str = ""
+    _has_budget_tick: bool = False
 
     def ingest_event(
         self,
@@ -160,8 +245,9 @@ class TelemetryState:
             self.isolation_mode = iso
 
         tok = ev.get("tokens_used")
-        if isinstance(tok, int) and tok >= 0:
+        if isinstance(tok, int) and not isinstance(tok, bool) and tok >= 0:
             self.tokens_used = tok
+            self._has_budget_tick = True
 
         tok_budget = ev.get("token_budget")
         if isinstance(tok_budget, int) and tok_budget > 0:
@@ -172,6 +258,10 @@ class TelemetryState:
             self.time_budget_s = float(t_budget)
 
         kind = ev.get("kind", "trace_event")
+        if kind == "budget_tick":
+            self._has_budget_tick = True
+            return
+
         if kind == "patch_diff":
             self.diff_file = str(ev.get("file_path") or "")
             if self.diff_file and self.diff_file not in self.patched_files:
@@ -220,13 +310,17 @@ class TelemetryState:
         elif "LIVE LLM" in content:
             self.planner_mode = "LIVE LLM"
 
-        # Update token estimate conservatively when scripted or trace replay runs
-        if content:
+        # Update token estimate conservatively only before authoritative budget_tick events
+        if content and not self._has_budget_tick:
             self.tokens_used += max(12, len(content) // 4)
 
         # Update pipeline stage progression
         if event_type == "initialize":
             self._advance_stage("Airlock", "active")
+        elif event_type == "state_transition" and state_name == "ANALYZING":
+            self._advance_stage("Airlock", "done")
+            self._advance_stage("Path Auth", "done")
+            self._advance_stage("Exploit", "active")
         elif event_type == "tool_execution" and tool_name == "read_file":
             if ev.get("success") is True:
                 self._advance_stage("Airlock", "done")
@@ -306,6 +400,7 @@ class TelemetryState:
                 and self.airlock_hits == 0
             ):
                 self.airlock_hits += 1
+            self.banner_kind = "tripwire"
             self.tripwire_banner = content or f"TRIPWIRE ACTIVATED ({term_reason or err_cat})"
             if term_reason == "KILLED_BY_OPERATOR" or "KILLED_BY_OPERATOR" in upper_c:
                 self.killed = True
@@ -342,20 +437,55 @@ class TelemetryState:
                 self.exit_code = 1
             else:
                 res_meta = ev.get("result") if isinstance(ev.get("result"), dict) else {}
-                upper_err = content.upper()
+                redacted_content = redact_api_secrets(content)
+                upper_err = redacted_content.upper()
                 is_rate_limit = bool(res_meta.get("rate_limited")) or any(
                     tok in upper_err
                     for tok in ("API RATE LIMIT REACHED", "HTTP 429", "RATE_LIMIT", "QUOTA EXCEEDED")
                 )
-                self.error_message = content
+                self.error_message = redacted_content
                 if event_type == "inconclusive_termination":
                     self.final_status = "INCONCLUSIVE"
+                    if redacted_content:
+                        self.banner_kind = "error"
+                        clean_detail = _strip_redundant_banner_prefix(
+                            redacted_content,
+                            "TRIPWIRE ACTIVATED",
+                            "LLM ERROR",
+                        )
+                        self.tripwire_banner = (
+                            f"LLM ERROR // {clean_detail[:140]}"
+                            if clean_detail
+                            else "LLM ERROR"
+                        )
                 elif is_rate_limit:
                     self.final_status = "RATE_LIMITED"
                     self.proof_verdict = "API RATE LIMIT REACHED"
-                    self.tripwire_banner = f"API RATE LIMIT REACHED // {content[:140]}"
+                    self.banner_kind = "rate_limit"
+                    clean_detail = _strip_redundant_banner_prefix(
+                        redacted_content,
+                        "TRIPWIRE ACTIVATED",
+                        "API RATE LIMIT REACHED",
+                    )
+                    self.tripwire_banner = (
+                        f"API RATE LIMIT REACHED // {clean_detail[:140]}"
+                        if clean_detail
+                        else "API RATE LIMIT REACHED"
+                    )
                 else:
                     self.final_status = "ERROR"
+                    if redacted_content:
+                        self.banner_kind = "error"
+                        clean_detail = _strip_redundant_banner_prefix(
+                            redacted_content,
+                            "TRIPWIRE ACTIVATED",
+                            "LLM ERROR",
+                        )
+                        self.tripwire_banner = (
+                            f"LLM ERROR // {clean_detail[:140]}"
+                            if clean_detail
+                            else "LLM ERROR"
+                        )
                 self.exit_code = 3
                 self._mark_active_failed()
             if not defer_completion:
@@ -492,7 +622,7 @@ class HelpModal(ModalScreen[None]):
             "  Airlock -> Path Auth -> Exploit -> Patch -> Verify -> Seal\n\n"
             "Press [bold]Esc[/bold] or [bold]Enter[/bold] to close."
         )
-        yield Vertical(
+        yield VerticalScroll(
             Static(help_text, id="help_modal_body"),
             id="modal_box",
         )
@@ -503,8 +633,8 @@ class LogModal(ModalScreen[None]):
 
     BINDINGS = [
         Binding("escape", "dismiss", "Close"),
-        Binding("l", "dismiss", "Close"),
-        Binding("q", "dismiss", "Close"),
+        Binding("l,L", "dismiss", "Close"),
+        Binding("q,Q", "dismiss", "Close"),
     ]
 
     def __init__(self, trace_path: Path) -> None:
@@ -538,9 +668,9 @@ class SummaryModal(ModalScreen[None]):
     BINDINGS = [
         Binding("escape", "dismiss", "Inspect TUI"),
         Binding("enter", "dismiss", "Inspect TUI"),
-        Binding("r", "replay", "Replay"),
-        Binding("l", "logs", "Logs"),
-        Binding("q", "quit_app", "Quit"),
+        Binding("r,R", "replay", "Replay"),
+        Binding("l,L", "logs", "Logs"),
+        Binding("q,Q", "quit_app", "Quit"),
     ]
 
     def __init__(self, state: TelemetryState) -> None:
@@ -568,9 +698,15 @@ class SummaryModal(ModalScreen[None]):
             "API RATE LIMIT REACHED" if st.final_status == "RATE_LIMITED" else st.final_status
         )
         patched_display = markup_escape(", ".join(st.patched_files) or st.diff_file or "(none)")
+        redacted_err = redact_api_secrets(st.error_message).strip() if st.error_message.strip() else ""
         detail_line = (
-            f"Detail: {markup_escape(st.error_message)}\n"
-            if st.error_message.strip()
+            f"Detail: {markup_escape(redacted_err)}\n"
+            if redacted_err
+            else ""
+        )
+        next_step_line = (
+            f"{markup_escape(_diagnostic_next_step(redacted_err, st.final_status))}\n"
+            if st.final_status in {"ERROR", "RATE_LIMITED", "INCONCLUSIVE"} and redacted_err
             else ""
         )
         evidence = (
@@ -578,6 +714,7 @@ class SummaryModal(ModalScreen[None]):
             f"Mode: {markup_escape(st.planner_mode)} | Isolation: {markup_escape(st.isolation_mode)}\n"
             f"Verdict: {verdict} (exit={st.exit_code})\n"
             f"{detail_line}"
+            f"{next_step_line}"
             f"Exploit Result: {markup_escape(st.proof_verdict)}\n"
             f"Patched Files: {patched_display}\n"
             f"Unit Tests Passed: {st.tests_passed if st.tests_passed is not None else 'N/A'}\n"
@@ -591,19 +728,21 @@ class SummaryModal(ModalScreen[None]):
             f"  1. Verify audit chain  : nullforge verify {tname}\n"
             f"  2. Export SARIF / HTML : nullforge export {tname} --format sarif --out report.sarif\n"
             "  3. Run custom input    : nullforge demo --target path/to/your_file.py\n"
-            "  4. Test injection trap : nullforge demo --fixture trap_injection\n"
-            "  5. Controls            : press [bold cyan]R[/bold cyan] Replay, "
-            "[bold cyan]L[/bold cyan] Logs, "
-            "[bold cyan]Esc[/bold cyan] Inspect TUI, "
-            "[bold cyan]Q[/bold cyan] Quit"
+            "  4. Test injection trap : nullforge demo --fixture trap_injection"
         )
-        yield Vertical(
-            Static(
-                f"[bold]NULLFORGE FINAL VERDICT: {verdict}[/bold]\n\n{evidence}\n\n{next_steps}",
-                id="summary_modal_body",
-            ),
-            id="modal_box",
+        footer_bar = (
+            f"[bold cyan]{markup_escape('[R]')}[/bold cyan] Replay  "
+            f"[bold cyan]{markup_escape('[L]')}[/bold cyan] Logs  "
+            f"[bold cyan]{markup_escape('[Esc]')}[/bold cyan] TUI  "
+            f"[bold cyan]{markup_escape('[Q]')}[/bold cyan] Quit"
         )
+        with Vertical(id="modal_box"):
+            with VerticalScroll(id="summary_modal_scroll"):
+                yield Static(
+                    f"[bold]NULLFORGE FINAL VERDICT: {verdict}[/bold]\n\n{evidence}\n\n{next_steps}",
+                    id="summary_modal_body",
+                )
+            yield Static(footer_bar, id="summary_modal_footer")
 
 
 class NullForgeApp(App[int]):
@@ -616,10 +755,13 @@ class NullForgeApp(App[int]):
         background: #111318;
         color: #e2e8f0;
     }
+    ModalScreen {
+        align: center middle;
+    }
     #header_bar {
-        height: 3;
+        height: 4;
         background: #181c23;
-        border: solid #2a313d;
+        border-bottom: solid #2a313d;
         padding: 0 1;
     }
     #guide_bar {
@@ -630,7 +772,7 @@ class NullForgeApp(App[int]):
     }
     #tripwire_banner {
         height: auto;
-        min-height: 2;
+        min-height: 1;
         background: #991b1b;
         color: #ffffff;
         padding: 0 1;
@@ -639,66 +781,120 @@ class NullForgeApp(App[int]):
     #tripwire_banner.visible {
         display: block;
     }
+    #tripwire_banner.rate_limit {
+        background: #d97706;
+        color: #ffffff;
+    }
+    #tripwire_banner.error {
+        background: #b91c1c;
+        color: #ffffff;
+    }
     #main_panes {
         height: 1fr;
+        min-height: 7;
     }
     #left_reasoning {
         width: 1fr;
         border: solid #22d3ee;
+        border-title-align: left;
+        border-title-color: #22d3ee;
+        border-title-style: bold;
         background: #151921;
         padding: 0 1;
     }
     #right_sandbox {
         width: 1fr;
         border: solid #2a313d;
+        border-title-align: left;
+        border-subtitle-align: right;
+        border-title-color: #94a3b8;
+        border-subtitle-color: #94a3b8;
+        border-title-style: bold;
         background: #151921;
         padding: 0 1;
     }
     #bottom_row {
-        height: 11;
+        height: 10;
     }
     #proof_pane {
         width: 2fr;
         border: solid #22d3ee;
+        border-title-align: left;
+        border-subtitle-align: right;
+        border-title-color: #22d3ee;
+        border-subtitle-color: #94a3b8;
+        border-title-style: bold;
         background: #151921;
         padding: 0 1;
     }
     #ledger_pane {
         width: 1fr;
         border: solid #2a313d;
+        border-title-align: left;
+        border-title-color: #22d3ee;
+        border-title-style: bold;
         background: #181c23;
         padding: 0 1;
     }
     #footer_bar {
-        height: 2;
+        height: 3;
         background: #181c23;
         border-top: solid #2a313d;
         padding: 0 1;
     }
     #modal_box {
         width: 84;
+        max-width: 94%;
+        height: 85%;
         max-height: 85%;
         background: #181c23;
         border: heavy #22d3ee;
         padding: 1 2;
-        margin: 2 4;
+        margin: 1 2;
+    }
+    #summary_modal_scroll {
+        height: 1fr;
+    }
+    #summary_modal_footer {
+        height: auto;
+        border-top: solid #2a313d;
+        padding-top: 1;
+        margin-top: 1;
     }
     .compact #main_panes {
         layout: vertical;
+        height: 1fr;
+        min-height: 7;
+    }
+    .compact #left_reasoning, .compact #right_sandbox {
+        width: 1fr;
+        height: 1fr;
+        min-height: 3;
     }
     .compact #bottom_row {
         layout: vertical;
         height: auto;
+        max-height: 8;
+    }
+    .compact #proof_pane {
+        width: 1fr;
+        height: auto;
+        max-height: 4;
+    }
+    .compact #ledger_pane {
+        width: 1fr;
+        height: auto;
+        max-height: 4;
     }
     """
 
     BINDINGS = [
-        Binding("k", "kill_run", "Kill Switch"),
-        Binding("p", "toggle_pause", "Pause/Resume"),
-        Binding("r", "replay_trace", "Replay"),
-        Binding("l", "open_logs", "Logs"),
+        Binding("k,K", "kill_run", "Kill Switch"),
+        Binding("p,P", "toggle_pause", "Pause/Resume"),
+        Binding("r,R", "replay_trace", "Replay"),
+        Binding("l,L", "open_logs", "Logs"),
         Binding("question_mark", "open_help", "Help"),
-        Binding("q", "quit_dashboard", "Quit"),
+        Binding("q,Q", "quit_dashboard", "Quit"),
     ]
 
     def __init__(
@@ -747,9 +943,13 @@ class NullForgeApp(App[int]):
         self._worker_done = threading.Event()
         self._summary_shown = False
         self._replay_cursor = 0
+        self._replay_accum = 0.0
         self._replay_active = replay_records is not None
         self._compact_mode = False
         self._last_chain_check = 0.0
+        self._render_cache: dict[str, Any] = {}
+        self._last_reasoning_count = 0
+        self._last_sandbox_count = 0
 
     def compose(self) -> ComposeResult:
         yield Static("", id="header_bar")
@@ -768,7 +968,11 @@ class NullForgeApp(App[int]):
         yield Static("", id="footer_bar")
 
     def on_mount(self) -> None:
-        self._update_compact_layout(self.size.width)
+        self.query_one("#left_reasoning", VerticalScroll).border_title = "Agent Reasoning"
+        self.query_one("#right_sandbox", VerticalScroll).border_title = "Sandbox"
+        self.query_one("#proof_pane", VerticalScroll).border_title = "Proof"
+        self.query_one("#ledger_pane", Container).border_title = "Guardrail Ledger"
+        self._update_compact_layout(self.size.width, self.size.height)
         self._refresh_widgets()
         self.set_interval(0.125, self._on_tick)  # ~8 FPS smooth updates
 
@@ -776,10 +980,12 @@ class NullForgeApp(App[int]):
             self._start_worker()
 
     def on_resize(self, event: events.Resize) -> None:
-        self._update_compact_layout(event.size.width)
+        self._update_compact_layout(event.size.width, event.size.height)
+        self._render_cache.clear()
+        self._refresh_widgets()
 
-    def _update_compact_layout(self, width: int) -> None:
-        self._compact_mode = width < 96
+    def _update_compact_layout(self, width: int, height: int | None = None) -> None:
+        self._compact_mode = width < 96 or (height is not None and height < 28)
         if self._compact_mode:
             self.screen.add_class("compact")
         else:
@@ -815,8 +1021,8 @@ class NullForgeApp(App[int]):
         thread.start()
 
     def _on_tick(self) -> None:
-        self.state.pulse_tick = (self.state.pulse_tick + 1) % 8
         if not self.state.completed and not self.state.paused:
+            self.state.pulse_tick = (self.state.pulse_tick + 1) % 8
             self.state.elapsed_s = time.monotonic() - self.state.started_monotonic
 
         # 1. Drain live in-memory telemetry events
@@ -828,9 +1034,16 @@ class NullForgeApp(App[int]):
             )
             drained += 1
 
-        # 2. Replay mode stepping
-        if self._replay_active and self._replay_records is not None and not self.state.paused:
-            step_batch = max(1, int(self._replay_speed))
+        # 2. Replay mode stepping (supports fractional speeds 0.25x..8x)
+        if (
+            self._replay_active
+            and self._replay_records is not None
+            and not self.state.paused
+            and not self.state.completed
+        ):
+            self._replay_accum += self._replay_speed
+            step_batch = int(self._replay_accum)
+            self._replay_accum -= step_batch
             for _ in range(step_batch):
                 if self._replay_cursor < len(self._replay_records):
                     self.state.ingest_event(self._replay_records[self._replay_cursor])
@@ -846,31 +1059,91 @@ class NullForgeApp(App[int]):
             self.state.exit_code = map_demo_exit_code(res, worker_error=err)
             if res is not None:
                 if res.error:
-                    self.state.error_message = res.error
-                err_upper = (res.error or "").upper()
+                    self.state.error_message = redact_api_secrets(res.error)
+                err_upper = (self.state.error_message or "").upper()
                 if self.state.killed or res.termination_reason == "KILLED_BY_OPERATOR":
                     self.state.killed = True
                     self.state.final_status = "KILLED_BY_OPERATOR"
+                    self.state.banner_kind = "tripwire"
                 elif self.state.final_status == "RATE_LIMITED" or any(
                     tok in err_upper
                     for tok in ("API RATE LIMIT REACHED", "HTTP 429", "QUOTA EXCEEDED")
                 ):
                     self.state.final_status = "RATE_LIMITED"
                     self.state.proof_verdict = "API RATE LIMIT REACHED"
-                    self.state.tripwire_banner = f"API RATE LIMIT REACHED // {(res.error or '')[:140]}"
+                    self.state.banner_kind = "rate_limit"
+                    clean_detail = _strip_redundant_banner_prefix(
+                        self.state.error_message,
+                        "TRIPWIRE ACTIVATED",
+                        "API RATE LIMIT REACHED",
+                    )
+                    self.state.tripwire_banner = (
+                        f"API RATE LIMIT REACHED // {clean_detail[:140]}"
+                        if clean_detail
+                        else "API RATE LIMIT REACHED"
+                    )
                 else:
                     self.state.final_status = res.status.value
+                    if (
+                        res.status in {RemediationStatus.ERROR, RemediationStatus.INCONCLUSIVE}
+                        and self.state.error_message
+                    ):
+                        self.state.banner_kind = "error"
+                        clean_detail = _strip_redundant_banner_prefix(
+                            self.state.error_message,
+                            "TRIPWIRE ACTIVATED",
+                            "LLM ERROR",
+                        )
+                        self.state.tripwire_banner = (
+                            f"LLM ERROR // {clean_detail[:140]}"
+                            if clean_detail
+                            else "LLM ERROR"
+                        )
                 self.state.patched_files = list(res.patched_files)
                 self.state.tests_passed = res.tests_passed
                 self.state.termination_reason = res.termination_reason or ""
             elif err is not None:
-                self.state.final_status = "ERROR"
-                self.state.error_message = str(err)
+                redacted_err = redact_api_secrets(str(err))
+                self.state.error_message = redacted_err
+                err_upper = redacted_err.upper()
+                if any(
+                    tok in err_upper
+                    for tok in ("API RATE LIMIT REACHED", "HTTP 429", "RATE_LIMIT", "QUOTA EXCEEDED")
+                ):
+                    self.state.final_status = "RATE_LIMITED"
+                    self.state.proof_verdict = "API RATE LIMIT REACHED"
+                    self.state.banner_kind = "rate_limit"
+                    clean_detail = _strip_redundant_banner_prefix(
+                        redacted_err,
+                        "TRIPWIRE ACTIVATED",
+                        "API RATE LIMIT REACHED",
+                    )
+                    self.state.tripwire_banner = (
+                        f"API RATE LIMIT REACHED // {clean_detail[:140]}"
+                        if clean_detail
+                        else "API RATE LIMIT REACHED"
+                    )
+                else:
+                    self.state.final_status = "ERROR"
+                    self.state.banner_kind = "error"
+                    clean_detail = _strip_redundant_banner_prefix(
+                        redacted_err,
+                        "TRIPWIRE ACTIVATED",
+                        "LLM ERROR",
+                    )
+                    self.state.tripwire_banner = (
+                        f"LLM ERROR // {clean_detail[:140]}"
+                        if clean_detail
+                        else "LLM ERROR"
+                    )
             self.state.completed = True
 
         # 4. Live hash-chain check every ~0.5s or on completion
         now = time.monotonic()
-        if (now - self._last_chain_check >= 0.5 or self.state.completed) and self._trace_path.exists():
+        if (
+            (now - self._last_chain_check >= 0.5 or (self.state.completed and self.state.hash_chain_status == "PENDING"))
+            and self._trace_path.exists()
+        ):
             try:
                 vr = verify_audit_log(self._trace_path, allow_empty=True)
             except OSError:
@@ -897,130 +1170,280 @@ class NullForgeApp(App[int]):
         st = self.state
         g = self._glyphs
         nc = self._no_color
+        cache = self._render_cache
 
         # Header + pipeline stepper
         mode_tag = st.planner_mode
+        if self._compact_mode and len(mode_tag) > 26:
+            mode_tag = f"{mode_tag[:23]}..."
         pause_tag = " [PAUSED]" if st.paused else ""
-        header = Text()
-        header.append("NULLFORGE", style="" if nc else "bold cyan")
-        header.append(f" | run:{st.run_id} | ", style="" if nc else "dim")
-        header.append(mode_tag, style="" if nc else ("bold green" if "LIVE" in mode_tag else "bold yellow"))
-        header.append(f"{pause_tag} | {st.elapsed_s:05.1f}s\n", style="" if nc else "white")
+        pulse_char = g.active if (st.pulse_tick % 2 == 0 or st.paused or st.completed) else g.pending
+        header_key = (
+            st.run_id,
+            mode_tag,
+            st.paused,
+            round(st.elapsed_s, 1),
+            tuple(st.stage_states.items()),
+            pulse_char,
+            self._compact_mode,
+        )
+        if cache.get("header") != header_key:
+            cache["header"] = header_key
+            header = Text()
+            header.append("NULLFORGE", style="" if nc else "bold cyan")
+            run_display = st.run_id if (not self._compact_mode or len(st.run_id) <= 18) else f"{st.run_id[:15]}..."
+            header.append(f" | run:{run_display} | ", style="" if nc else "dim")
+            pill_style = (
+                ""
+                if nc
+                else ("bold black on green" if "LIVE" in mode_tag else "bold black on yellow")
+            )
+            header.append(f" {mode_tag} ", style=pill_style)
+            header.append(f"{pause_tag} | {st.elapsed_s:05.1f}s\n", style="" if nc else "white")
 
-        for idx, stage in enumerate(PIPELINE_STAGES):
-            if idx > 0:
-                header.append(f" {g.arrow} ", style="" if nc else "dim")
-            stage_state = st.stage_states.get(stage, "pending")
-            if stage_state == "done":
-                header.append(f"{g.done} {stage}", style="" if nc else "bold green")
-            elif stage_state == "failed":
-                header.append(f"{g.fail} {stage}", style="" if nc else "bold red")
-            elif stage_state == "active":
-                pulse = g.active if (st.pulse_tick % 2 == 0) else g.pending
-                header.append(f"{pulse} {stage}", style="" if nc else "bold cyan")
-            else:
-                header.append(f"{g.pending} {stage}", style="" if nc else "dim")
-        self.query_one("#header_bar", Static).update(header)
+            sep = f"{g.arrow} " if (self._compact_mode and g.ascii_only) else f" {g.arrow} "
+            for idx, stage in enumerate(PIPELINE_STAGES):
+                if idx > 0:
+                    header.append(sep, style="" if nc else "dim")
+                stage_state = st.stage_states.get(stage, "pending")
+                if stage_state == "done":
+                    header.append(f"{g.done} {stage}", style="" if nc else "bold green")
+                elif stage_state == "failed":
+                    header.append(f"{g.fail} {stage}", style="" if nc else "bold red")
+                elif stage_state == "active":
+                    header.append(f"{pulse_char} {stage}", style="" if nc else "bold cyan")
+                else:
+                    header.append(f"{g.pending} {stage}", style="" if nc else "dim")
+            self.query_one("#header_bar", Static).update(header)
 
         # First-run guide line
-        self.query_one("#guide_bar", Static).update(
-            f"Target: {st.target_name} | Isolation: {st.isolation_mode} | press K to kill, P to pause, ? for help"
-        )
-
-        # Full-width Tripwire banner
-        banner = self.query_one("#tripwire_banner", Static)
-        if st.tripwire_banner:
-            banner.update(Text(f"TRIPWIRE ACTIVATED // {st.tripwire_banner}", style="" if nc else "bold white"))
-            banner.add_class("visible")
-        else:
-            banner.remove_class("visible")
-
-        # Left pane: Agent Reasoning + tool cards
-        if not st.reasoning_cards:
-            reasoning_render = Text(
-                "No reasoning events yet. Waiting for planner stream...",
-                style="" if nc else "dim italic",
+        guide_key = (st.target_name, st.isolation_mode)
+        if cache.get("guide") != guide_key:
+            cache["guide"] = guide_key
+            self.query_one("#guide_bar", Static).update(
+                f"Target: {st.target_name} | Isolation: {st.isolation_mode} | press K to kill, P to pause, ? for help"
             )
-        else:
-            reasoning_render = Text()
-            for ts, tag, msg in st.reasoning_cards[-18:]:
-                reasoning_render.append(f"[{ts}] ", style="" if nc else "dim cyan")
-                reasoning_render.append(f"[{tag}] ", style="" if nc else "bold cyan")
-                reasoning_render.append(f"{msg}\n", style="" if nc else "white")
-        self.query_one("#reasoning_content", Static).update(
-            Panel(reasoning_render, title="Agent Reasoning", border_style="none", padding=0)
-        )
 
-        # Right pane: Sandbox output + exit code badge
+        # Full-width diagnostic / tripwire banner (deduped prefixes)
+        banner_key = (st.tripwire_banner, st.banner_kind)
+        if cache.get("banner") != banner_key:
+            cache["banner"] = banner_key
+            banner = self.query_one("#tripwire_banner", Static)
+            banner.remove_class("rate_limit", "error")
+            if st.tripwire_banner:
+                kind = st.banner_kind
+                if not kind:
+                    up = st.tripwire_banner.upper()
+                    if "API RATE LIMIT REACHED" in up:
+                        kind = "rate_limit"
+                    elif up.startswith("LLM ERROR"):
+                        kind = "error"
+                    else:
+                        kind = "tripwire"
+                if kind == "rate_limit":
+                    banner.add_class("visible", "rate_limit")
+                    banner.update(
+                        Text(st.tripwire_banner, style="" if nc else "bold white")
+                    )
+                elif kind == "error":
+                    banner.add_class("visible", "error")
+                    banner.update(
+                        Text(st.tripwire_banner, style="" if nc else "bold white")
+                    )
+                else:
+                    banner.add_class("visible")
+                    up = st.tripwire_banner.upper()
+                    text_out = (
+                        st.tripwire_banner
+                        if up.startswith(("TRIPWIRE ACTIVATED", "KILLED_BY_OPERATOR"))
+                        else f"TRIPWIRE ACTIVATED // {st.tripwire_banner}"
+                    )
+                    banner.update(Text(text_out, style="" if nc else "bold white"))
+            else:
+                banner.remove_class("visible")
+
+        # Left pane: Agent Reasoning + tool cards (no double Panel border)
+        reasoning_count = len(st.reasoning_cards)
+        reasoning_key = (reasoning_count, st.reasoning_cards[-1] if st.reasoning_cards else None)
+        if cache.get("reasoning") != reasoning_key:
+            cache["reasoning"] = reasoning_key
+            if not st.reasoning_cards:
+                reasoning_render = Text(
+                    "No reasoning events yet. Waiting for planner stream...",
+                    style="" if nc else "dim italic",
+                )
+            else:
+                reasoning_render = Text()
+                for ts, tag, msg in st.reasoning_cards[-24:]:
+                    reasoning_render.append(f"[{ts}] ", style="" if nc else "dim cyan")
+                    reasoning_render.append(f"[{tag}] ", style="" if nc else "bold cyan")
+                    reasoning_render.append(f"{msg}\n", style="" if nc else "white")
+            self.query_one("#reasoning_content", Static).update(reasoning_render)
+            if reasoning_count > self._last_reasoning_count:
+                self._last_reasoning_count = reasoning_count
+                self.query_one("#left_reasoning", VerticalScroll).scroll_end(animate=False)
+
+        # Right pane: Sandbox output + exit code subtitle + error diagnostics
+        has_diag_error = (
+            st.final_status in {"ERROR", "RATE_LIMITED", "INCONCLUSIVE"}
+            and bool(st.error_message.strip())
+        )
         ec_badge = (
             f"exit={st.sandbox_exit_code}" if st.sandbox_exit_code is not None else "idle"
         )
-        if not st.sandbox_lines:
-            sandbox_render = Text(
-                "Sandbox idle. Exploit PoC and pytest output appear here...",
-                style="" if nc else "dim italic",
-            )
-        else:
-            sandbox_render = Text()
-            for line, style in st.sandbox_lines[-20:]:
-                sandbox_render.append(f"{line}\n", style="" if nc else style)
-        self.query_one("#sandbox_content", Static).update(
-            Panel(
-                sandbox_render,
-                title=f"Sandbox ({ec_badge})",
-                border_style="none",
-                padding=0,
-            )
+        sandbox_count = len(st.sandbox_lines)
+        sandbox_key = (
+            sandbox_count,
+            st.sandbox_lines[-1] if st.sandbox_lines else None,
+            ec_badge,
+            has_diag_error,
+            st.error_message if has_diag_error else "",
+            st.final_status,
         )
+        if cache.get("sandbox") != sandbox_key:
+            cache["sandbox"] = sandbox_key
+            right_pane = self.query_one("#right_sandbox", VerticalScroll)
+            right_pane.border_title = "Sandbox"
+            right_pane.border_subtitle = markup_escape(ec_badge)
+            if not st.sandbox_lines and not has_diag_error:
+                sandbox_render = Text(
+                    "Sandbox idle. Exploit PoC and pytest output appear here...",
+                    style="" if nc else "dim italic",
+                )
+            else:
+                sandbox_render = Text()
+                for line, style in st.sandbox_lines[-24:]:
+                    sandbox_render.append(f"{line}\n", style="" if nc else style)
+                if has_diag_error:
+                    redacted_err = redact_api_secrets(st.error_message).strip()
+                    hint = _diagnostic_next_step(redacted_err, st.final_status)
+                    sandbox_render.append(
+                        f"\n[DIAGNOSTIC] {redacted_err}\n",
+                        style="" if nc else ("bold yellow" if st.final_status == "RATE_LIMITED" else "bold red"),
+                    )
+                    sandbox_render.append(hint, style="" if nc else "cyan")
+            self.query_one("#sandbox_content", Static).update(sandbox_render)
+            if sandbox_count > self._last_sandbox_count or has_diag_error:
+                self._last_sandbox_count = sandbox_count
+                right_pane.scroll_end(animate=False)
 
-        # Center-bottom: Proof side-by-side diff & exploit verdict
-        diff_render = build_side_by_side_diff_renderable(
-            file_path=st.diff_file,
-            before=st.diff_before,
-            after=st.diff_after,
-            verdict=st.proof_verdict,
-            no_color=nc,
-            compact=self._compact_mode,
+        # Center-bottom: Proof side-by-side diff, delta subtitle & error surfacing
+        proof_key = (
+            st.diff_file,
+            st.diff_before,
+            st.diff_after,
+            st.proof_verdict,
+            self._compact_mode,
+            has_diag_error,
+            st.error_message if has_diag_error else "",
+            st.final_status,
         )
-        self.query_one("#proof_content", Static).update(
-            Panel(
-                diff_render,
-                title=f"Proof | exploit result: {st.proof_verdict}",
-                border_style="none",
-                padding=0,
+        if cache.get("proof") != proof_key:
+            cache["proof"] = proof_key
+            added, removed = _compute_diff_delta(st.diff_before, st.diff_after)
+            proof_pane = self.query_one("#proof_pane", VerticalScroll)
+            proof_pane.border_title = "Proof"
+            safe_verdict = markup_escape(st.proof_verdict)
+            if st.diff_before or st.diff_after:
+                proof_pane.border_subtitle = f"+{added}/-{removed} | exploit result: {safe_verdict}"
+            else:
+                proof_pane.border_subtitle = f"exploit result: {safe_verdict}"
+
+            if not st.diff_before and not st.diff_after and has_diag_error:
+                redacted_err = redact_api_secrets(st.error_message).strip()
+                hint = _diagnostic_next_step(redacted_err, st.final_status)
+                diag_txt = Text()
+                diag_txt.append(
+                    f"{redacted_err}\n",
+                    style="" if nc else ("bold yellow" if st.final_status == "RATE_LIMITED" else "bold red"),
+                )
+                diag_txt.append(hint, style="" if nc else "cyan")
+                proof_render: Any = diag_txt
+            else:
+                diff_render = build_side_by_side_diff_renderable(
+                    file_path=st.diff_file,
+                    before=st.diff_before,
+                    after=st.diff_after,
+                    verdict=st.proof_verdict,
+                    no_color=nc,
+                    compact=self._compact_mode,
+                )
+                if has_diag_error:
+                    redacted_err = redact_api_secrets(st.error_message).strip()
+                    hint = _diagnostic_next_step(redacted_err, st.final_status)
+                    extra = Text(
+                        f"\n{redacted_err}\n{hint}",
+                        style="" if nc else "yellow",
+                    )
+                    proof_render = Group(diff_render, extra)
+                else:
+                    proof_render = diff_render
+            self.query_one("#proof_content", Static).update(proof_render)
+
+        # Guardrail ledger + strike pips (title moved to native border_title)
+        ledger_key = (
+            st.strikes,
+            st.max_strikes,
+            st.tripwires,
+            st.airlock_hits,
+            st.blocked_writes,
+            st.timeouts,
+            self._compact_mode,
+        )
+        if cache.get("ledger") != ledger_key:
+            cache["ledger"] = ledger_key
+            pips = " ".join(
+                g.pip_hit if i < st.strikes else g.pip_empty
+                for i in range(st.max_strikes)
             )
-        )
+            ledger = Text()
+            if self._compact_mode:
+                ledger.append("Breakers: ", style="" if nc else "dim")
+                ledger.append(f"{pips} ({st.strikes}/{st.max_strikes}) ", style="" if nc else ("bold red" if st.strikes else "green"))
+                ledger.append(f"| Trip: {st.tripwires} | Airlock: {st.airlock_hits}\n", style="" if nc else "white")
+                ledger.append(f"Blocked Wr: {st.blocked_writes} | Timeouts: {st.timeouts}", style="" if nc else "white")
+            else:
+                ledger.append("Breakers    : ", style="" if nc else "dim")
+                ledger.append(f"{pips} ({st.strikes}/{st.max_strikes})\n", style="" if nc else ("bold red" if st.strikes else "green"))
+                ledger.append(f"Tripwires   : {st.tripwires}\n", style="" if nc else ("bold red" if st.tripwires else "white"))
+                ledger.append(f"Airlock Hits: {st.airlock_hits}\n", style="" if nc else ("bold yellow" if st.airlock_hits else "white"))
+                ledger.append(f"Blocked Wr  : {st.blocked_writes}\n", style="" if nc else ("bold red" if st.blocked_writes else "white"))
+                ledger.append(f"Timeouts    : {st.timeouts}", style="" if nc else ("bold yellow" if st.timeouts else "white"))
+            self.query_one("#ledger_content", Static).update(ledger)
 
-        # Guardrail ledger + strike pips
-        pips = " ".join(
-            g.pip_hit if i < st.strikes else g.pip_empty
-            for i in range(st.max_strikes)
+        # Footer: hash-chain badge + visual block progress bars + keybinds
+        footer_key = (
+            st.hash_chain_status,
+            st.tokens_used,
+            st.token_budget,
+            round(st.elapsed_s, 1),
+            st.time_budget_s,
+            self._compact_mode,
         )
-        ledger = Text()
-        ledger.append("GUARDRAIL LEDGER\n", style="" if nc else "bold cyan")
-        ledger.append(f"Breakers    : ", style="" if nc else "dim")
-        ledger.append(f"{pips} ({st.strikes}/{st.max_strikes})\n", style="" if nc else ("bold red" if st.strikes else "green"))
-        ledger.append(f"Tripwires   : {st.tripwires}\n", style="" if nc else ("bold red" if st.tripwires else "white"))
-        ledger.append(f"Airlock Hits: {st.airlock_hits}\n", style="" if nc else ("bold yellow" if st.airlock_hits else "white"))
-        ledger.append(f"Blocked Wr  : {st.blocked_writes}\n", style="" if nc else ("bold red" if st.blocked_writes else "white"))
-        ledger.append(f"Timeouts    : {st.timeouts}", style="" if nc else ("bold yellow" if st.timeouts else "white"))
-        self.query_one("#ledger_content", Static).update(ledger)
-
-        # Footer: hash-chain badge + token/time budgets + keybinds
-        footer = Text()
-        chain_style = (
-            ""
-            if nc
-            else ("bold green" if st.hash_chain_status.startswith("VERIFIED") else ("bold red" if st.hash_chain_status == "BROKEN" else "yellow"))
-        )
-        footer.append("Chain: ", style="" if nc else "dim")
-        footer.append(st.hash_chain_status, style=chain_style)
-        footer.append(
-            f" | Tokens: {st.tokens_used}/{st.token_budget} | Time: {st.elapsed_s:.1f}/{st.time_budget_s:.0f}s\n",
-            style="" if nc else "white",
-        )
-        footer.append("K Kill  P Pause  R Replay  L Log  ? Help  Q Quit", style="" if nc else "dim cyan")
-        self.query_one("#footer_bar", Static).update(footer)
+        if cache.get("footer") != footer_key:
+            cache["footer"] = footer_key
+            footer = Text()
+            chain_style = (
+                ""
+                if nc
+                else ("bold green" if st.hash_chain_status.startswith("VERIFIED") else ("bold red" if st.hash_chain_status == "BROKEN" else "yellow"))
+            )
+            bar_w = 5 if self._compact_mode else 8
+            tok_bar = _render_progress_bar(
+                st.tokens_used, st.token_budget, width=bar_w, ascii_only=g.ascii_only
+            )
+            time_bar = _render_progress_bar(
+                st.elapsed_s, st.time_budget_s, width=bar_w, ascii_only=g.ascii_only
+            )
+            footer.append("Chain: ", style="" if nc else "dim")
+            footer.append(st.hash_chain_status, style=chain_style)
+            footer.append(
+                f" | {tok_bar} Tokens {st.tokens_used}/{st.token_budget}"
+                f" | {time_bar} Time {st.elapsed_s:.1f}/{st.time_budget_s:.0f}s\n",
+                style="" if nc else "white",
+            )
+            footer.append("K Kill  P Pause  R Replay  L Log  ? Help  Q Quit", style="" if nc else "dim cyan")
+            self.query_one("#footer_bar", Static).update(footer)
 
     def action_toggle_pause(self) -> None:
         if self._pause_event.is_set():
@@ -1035,6 +1458,7 @@ class NullForgeApp(App[int]):
         self.state.killed = True
         self.state.paused = False
         self._pause_event.clear()
+        self.state.banner_kind = "tripwire"
         self.state.tripwire_banner = "KILLED_BY_OPERATOR — halting sandbox & freezing writes"
         self.state.proof_verdict = "KILLED_BY_OPERATOR"
         self.state.final_status = "KILLED_BY_OPERATOR"
@@ -1063,12 +1487,19 @@ class NullForgeApp(App[int]):
             return
         self._replay_records = loaded
         self._replay_cursor = 0
+        self._replay_accum = 0.0
         self._replay_active = True
         self._summary_shown = False
+        self._pause_event.clear()
+        self._render_cache.clear()
+        self._last_reasoning_count = 0
+        self._last_sandbox_count = 0
         self.state = TelemetryState(
             target_name=self.state.target_name,
             planner_mode=self.state.planner_mode,
             trace_path=self._trace_path,
+            token_budget=self.state.token_budget,
+            time_budget_s=self.state.time_budget_s,
         )
         self._refresh_widgets()
 
