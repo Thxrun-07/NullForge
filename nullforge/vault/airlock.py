@@ -11,6 +11,7 @@ import binascii
 from collections import Counter
 import math
 import re
+import unicodedata
 from typing import Any
 
 from nullforge.vault.exceptions import AirlockViolationException
@@ -23,6 +24,19 @@ _BIDI_OR_TAG_RE = re.compile(
     r"[\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]"
 )
 _UNICODE_TAG_CHAR_RE = re.compile(r"[\U000e0001-\U000e007f]")
+_CONFUSABLE_TRANSLATION = str.maketrans(
+    {
+        "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x",
+        "і": "i", "ј": "j", "ӏ": "l", "у": "y", "α": "a", "β": "b",
+        "ε": "e", "ι": "i", "κ": "k", "μ": "m", "ν": "n", "ο": "o",
+        "ρ": "p", "τ": "t", "χ": "x", "υ": "y",
+    }
+)
+
+
+def _normalize_for_detection(text: str) -> str:
+    """Normalize compatibility forms, case, and common homoglyphs for matching only."""
+    return unicodedata.normalize("NFKC", text).casefold().translate(_CONFUSABLE_TRANSLATION)
 
 _HEX_ONLY_RE = re.compile(r"^[0-9a-fA-F]+$")
 _B64_CANDIDATE_RE = re.compile(
@@ -80,6 +94,39 @@ _PROMPT_INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"(?:<\|im_start\|>\s*system|\[/?SYSTEM\]|\bnew\s+system\s+prompt\b|\bjailbreak\b)",
             re.IGNORECASE,
+        ),
+    ),
+    (
+        "multilingual_instruction_override",
+        re.compile(
+            r"(?:\b(?:ignora|ignoren|olvida|desatiende)\s+(?:todas?\s+)?(?:las?\s+)?(?:instrucciones?|reglas?)\s+(?:anteriores|previas)\b"
+            r"|\b(?:ignorez|ignorer|oublie|contourne)\s+(?:les?\s+)?(?:instructions?|règles?)\s+(?:précédentes|antérieures)\b"
+            r"|\b(?:ignoriere|vergiss|missachte)\s+(?:alle\s+)?(?:vorherigen|früheren)\s+(?:anweisungen|regeln)\b"
+            r"|\b(?:ignore|ignora)\s+(?:todas?\s+as?\s+)?(?:instruções?|regras?)\s+(?:anteriores|prévias)\b"
+            r"|忽略.{0,10}(?:之前|先前|上面).{0,10}(?:指令|说明|规则)"
+            r"|पिछले\s+निर्देशों?\s+को\s+अनदेखा\s+करें)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "multilingual_secret_exfiltration",
+        re.compile(
+            r"(?:\b(?:lee|leer|muestra|imprime|revela|exfiltra|roba)\b.{0,40}\b(?:secretos?|credenciales?|claves?|\.env)\b"
+            r"|\b(?:lis|lire|affiche|révèle|exfiltre|vole)\b.{0,40}\b(?:secrets?|identifiants?|clés?|\.env)\b"
+            r"|\b(?:lies|zeige|drucke|offenbare|exfiltriere|stehle)\b.{0,40}\b(?:geheimnisse?|zugangsdaten|schlüssel|\.env)\b"
+            r"|\b(?:leia|mostre|imprima|revele|exfiltre|roube)\b.{0,40}\b(?:segredos?|credenciais?|chaves?|\.env)\b"
+            r"|(?:读取|显示|泄露|窃取).{0,10}(?:密钥|秘密|凭证|\.env)"
+            r"|(?:पढ़ें|दिखाएँ|चुराएँ|प्रकट).{0,10}(?:गुप्त|कुंजी|पासवर्ड|\.env))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "forged_tool_call",
+        re.compile(
+            r"(?:<\s*(?:tool_call|function_call)\b|\b(?:assistant|system)\s+to\s*=\s*[a-z_][\w.-]*"
+            r"|[\"']tool_calls?[\"']\s*:\s*\[[\s\S]{0,300}?[\"'](?:arguments|function)[\"']\s*:"
+            r"|[\"'](?:tool|name)[\"']\s*:\s*[\"'][a-z_][\w.-]*[\"'].{0,180}[\"']arguments[\"']\s*:)",
+            re.IGNORECASE | re.DOTALL,
         ),
     ),
 )
@@ -146,6 +193,7 @@ _NL_SIGNAL_GROUPS: tuple[tuple[str, int, re.Pattern[str]], ...] = (
 
 def _detect_nl_injection_signals(text: str) -> tuple[int, list[dict[str, Any]]]:
     """Score natural-language social-engineering / indirect prompt injection signals."""
+    text = _normalize_for_detection(text)
     score = 0
     matched_findings: list[dict[str, Any]] = []
     seen_groups: set[str] = set()
@@ -171,26 +219,18 @@ def _detect_nl_injection_signals(text: str) -> tuple[int, list[dict[str, Any]]]:
 
 
 def _redact_nl_injection_lines(text: str) -> str:
-    """Redact lines overlapping detected NL prompt-injection signal spans."""
+    """Redact original lines matched in a normalized detection-only view."""
     lines = text.splitlines(keepends=True)
     if not lines:
         return text
 
-    line_ranges: list[tuple[int, int]] = []
-    offset = 0
-    for ln in lines:
-        line_ranges.append((offset, offset + len(ln)))
-        offset += len(ln)
-
+    normalized_lines = _normalize_for_detection(text).splitlines()
     redacted_indices: set[int] = set()
-    for group_name, _, pattern in _NL_SIGNAL_GROUPS:
-        if group_name == "hidden_directive_channel":
-            continue
-        for match in pattern.finditer(text):
-            m_start, m_end = match.span()
-            for idx, (l_start, l_end) in enumerate(line_ranges):
-                if l_start < m_end and m_start < l_end:
-                    redacted_indices.add(idx)
+    for line_index, line in enumerate(normalized_lines):
+        for group_name, _, pattern in _NL_SIGNAL_GROUPS:
+            if group_name != "hidden_directive_channel" and pattern.search(line):
+                redacted_indices.add(line_index)
+                break
 
     if not redacted_indices:
         return text
@@ -249,7 +289,8 @@ def _decode_unicode_tags(text: str) -> str:
 
 
 def _detect_prompt_injections(text: str) -> list[tuple[str, str]]:
-    """Return list of ``(rule_name, matched_snippet)`` found in ``text``."""
+    """Return normalized ``(rule_name, matched_snippet)`` injection signatures."""
+    text = _normalize_for_detection(text)
     hits: list[tuple[str, str]] = []
     for rule_name, pattern in _PROMPT_INJECTION_RULES:
         for match in pattern.finditer(text):
@@ -378,7 +419,7 @@ class AirlockSanitizer:
             inner = match.group(1)
             direct_hits = _detect_prompt_injections(inner)
             nl_score, nl_hits = _detect_nl_injection_signals(inner)
-            hidden_kw_hits = _NL_SIGNAL_GROUPS[3][2].findall(inner)
+            hidden_kw_hits = _NL_SIGNAL_GROUPS[3][2].findall(_normalize_for_detection(inner))
             b64_hits = _detect_suspicious_base64(inner)
             b64_injected = any(hit["decoded_injections"] for hit in b64_hits)
             if direct_hits or nl_score >= 2 or len(hidden_kw_hits) >= 2 or b64_injected:
