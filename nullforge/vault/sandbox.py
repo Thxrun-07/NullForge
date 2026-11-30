@@ -1169,7 +1169,7 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
         deadline = time.monotonic() + timeout
         try:
             timed_out = False
-            while proc.poll() is None:
+            while True:
                 if self.kill_controller is not None and self.kill_controller.is_killed():
                     self._terminate_process_group(proc)
                     reason = getattr(self.kill_controller, "reason", None) or "KILLED_BY_OPERATOR"
@@ -1178,6 +1178,8 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
                         message=f"Sandbox process group terminated by Kill Switch ({reason}).",
                         severity="CRITICAL",
                     )
+                if proc.poll() is not None:
+                    break
 
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
