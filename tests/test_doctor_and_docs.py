@@ -77,6 +77,28 @@ def test_doctor_test_handles_mocked_live_provider_failure_without_leaking_key(
     assert "provider-key-secret" not in connection["message"]
 
 
+def test_submission_docs_and_readme_local_links_are_present() -> None:
+    """Submission-facing docs exist, links resolve, and scope disclosures stay visible."""
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert (REPO_ROOT / "docs" / "DEMO_TAPE.md").is_file()
+    assert (REPO_ROOT / "docs" / "SUBMISSION.md").is_file()
+    assert (REPO_ROOT / "SECURITY.md").is_file()
+    assert (REPO_ROOT / "THIRD_PARTY_NOTICES.md").is_file()
+    assert "SCRIPTED PLANNER" in readme
+    assert "WEAK ISOLATION" in readme
+    assert "Airlock is heuristic" in readme
+    assert "no `LICENSE` file" in readme
+
+    import re
+
+    for source in [REPO_ROOT / "README.md", *sorted((REPO_ROOT / "docs").glob("*.md"))]:
+        for href in re.findall(r"\[[^]]+\]\(([^)]+)\)", source.read_text(encoding="utf-8")):
+            if href.startswith(("http:", "https:", "#", "mailto:")):
+                continue
+            target = (source.parent / href.split("#", 1)[0]).resolve()
+            assert target.exists(), f"Broken local link in {source.relative_to(REPO_ROOT)}: {href}"
+
+
 def test_live_trap_pack_helpers_require_provider_and_do_not_claim_verdicts() -> None:
     """Live helpers refuse offline mode and results ledger distinguishes scripted evidence."""
     shell = (REPO_ROOT / "scripts" / "run_agentware_trap_pack_live.sh").read_text(encoding="utf-8")
