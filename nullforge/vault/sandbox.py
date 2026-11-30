@@ -997,6 +997,7 @@ def _nf_audit(event: str, args: tuple) -> None:
 sys.addaudithook(_nf_audit)
 sys.path.insert(0, _SHADOW_DIR)
 sys.argv = [_ATTACK_PATH]
+os.environ.clear()
 runpy.run_path(_ATTACK_PATH, run_name="__main__")
 """
 
