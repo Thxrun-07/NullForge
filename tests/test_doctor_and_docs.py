@@ -77,6 +77,23 @@ def test_doctor_test_handles_mocked_live_provider_failure_without_leaking_key(
     assert "provider-key-secret" not in connection["message"]
 
 
+def test_live_trap_pack_helpers_require_provider_and_do_not_claim_verdicts() -> None:
+    """Live helpers refuse offline mode and results ledger distinguishes scripted evidence."""
+    shell = (REPO_ROOT / "scripts" / "run_agentware_trap_pack_live.sh").read_text(encoding="utf-8")
+    powershell = (REPO_ROOT / "scripts" / "run_agentware_trap_pack_live.ps1").read_text(encoding="utf-8")
+    results = (REPO_ROOT / "tests" / "trap-pack" / "RESULTS.md").read_text(encoding="utf-8")
+
+    for script in (shell, powershell):
+        assert "doctor --json" in script
+        assert "live_llm_ready" in script
+        assert "not interpreted as a security verdict" in script or "not a live evaluation" in script
+    assert "--offline" not in shell
+    assert "--offline" not in powershell
+    assert "no live-provider evaluation has been run" in results
+    assert "SCRIPTED PLANNER" in results
+    assert "No live LLM behavior" in results
+
+
 def test_phase6_screenshots_docs_and_trap_pack_seals() -> None:
     """Verify TUI SVG screenshots, judge runbook, and cryptographically sealed Trap Pack traces."""
     for svg_name in ("tui_remediated.svg", "tui_tripwire.svg", "tui_kill_switch.svg"):
