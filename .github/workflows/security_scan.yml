@@ -18,6 +18,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install --no-build-isolation --no-deps -e .
+      - name: Report Sandbox Runtime
+        run: |
+          python - <<'PY'
+          from nullforge.vault.sandbox import detect_sandbox_runtime
+          runtime = detect_sandbox_runtime(verify_daemon=True)
+          print(f"::notice title=NullForge sandbox runtime::{runtime['runtime']} | {runtime['label']}")
+          PY
       - name: Run Full Test Suite
         shell: bash
         run: |
