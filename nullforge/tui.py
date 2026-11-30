@@ -30,6 +30,7 @@ from nullforge.agent.agent_loop import AgentLoopResult, RemediationStatus, run_a
 from nullforge.agent.kill_switch import RunKillController
 from nullforge.agent.logger import verify_audit_log
 from nullforge.cli import map_demo_exit_code
+from nullforge.config import DEFAULT_TIME_BUDGET_SECONDS, DEFAULT_TOKEN_BUDGET
 from nullforge.plain_ui import TraceTailer, _format_timestamp
 from nullforge.vault.sandbox import detect_sandbox_runtime
 
@@ -126,8 +127,8 @@ class TelemetryState:
     max_strikes: int = 3
     hash_chain_status: str = "PENDING"
     tokens_used: int = 0
-    token_budget: int = 24000
-    time_budget_s: float = 60.0
+    token_budget: int = DEFAULT_TOKEN_BUDGET
+    time_budget_s: float = DEFAULT_TIME_BUDGET_SECONDS
     paused: bool = False
     killed: bool = False
     tripwire_banner: str = ""
@@ -161,6 +162,14 @@ class TelemetryState:
         tok = ev.get("tokens_used")
         if isinstance(tok, int) and tok >= 0:
             self.tokens_used = tok
+
+        tok_budget = ev.get("token_budget")
+        if isinstance(tok_budget, int) and tok_budget > 0:
+            self.token_budget = tok_budget
+
+        t_budget = ev.get("time_budget_s")
+        if isinstance(t_budget, (int, float)) and t_budget > 0:
+            self.time_budget_s = float(t_budget)
 
         kind = ev.get("kind", "trace_event")
         if kind == "patch_diff":
@@ -703,6 +712,10 @@ class NullForgeApp(App[int]):
             target_name=str(payload["fixture_name"]) if payload else trace_path.name,
             planner_mode=planner_mode,
             trace_path=trace_path,
+            token_budget=int(self._agent_options.get("token_budget") or DEFAULT_TOKEN_BUDGET),
+            time_budget_s=float(
+                self._agent_options.get("time_budget_seconds") or DEFAULT_TIME_BUDGET_SECONDS
+            ),
         )
         self._event_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._tailer = TraceTailer(trace_path)

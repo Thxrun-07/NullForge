@@ -33,7 +33,15 @@ from nullforge.agent.kill_switch import (
     list_active_runs,
     trigger_kill_by_run_id,
 )
+from nullforge.agent.llm_client import validate_llm_endpoint_url
 from nullforge.agent.logger import verify_audit_log
+from nullforge.config import (
+    PROVIDER_PRESETS,
+    RuntimeSettings,
+    load_env_file,
+    resolve_runtime_settings,
+    write_env_file,
+)
 from nullforge.plain_ui import NullForgeDashboard, TraceTailer
 from nullforge.policy import NullForgePolicy, load_policy
 from nullforge.reporting import build_report_model, export_report
@@ -230,16 +238,26 @@ def build_target_execution_payload(
     }
 
 
-def _resolve_planner_mode(offline: bool) -> str:
-    """Return accurate planner label (never claims LIVE LLM without configured API key)."""
-    if (
-        not offline
-        and os.environ.get("OPENAI_API_KEY", "").strip()
-        and os.environ.get("NULLFORGE_OFFLINE") != "1"
-    ):
-        model = os.environ.get("NULLFORGE_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
-        return f"LIVE LLM ({model})"
-    return "SCRIPTED PLANNER"
+def _resolve_planner_mode(
+    offline: bool,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    api_key_env_var: str | None = None,
+    api_key_override: str | None = None,
+    env_file: Path | None = None,
+) -> str:
+    """Return accurate planner label (never claims LIVE LLM without configured credentials)."""
+    return resolve_runtime_settings(
+        provider=provider,
+        model=model,
+        base_url=base_url,
+        api_key_env_var=api_key_env_var,
+        api_key_override=api_key_override,
+        offline=offline,
+        env_file=env_file,
+    ).planner_mode
 
 
 def map_demo_exit_code(result: AgentLoopResult | None, *, worker_error: Exception | None = None) -> int:
@@ -604,6 +622,123 @@ def _policy_to_agent_kwargs(policy_path: Path | None) -> tuple[NullForgePolicy, 
     return policy, kwargs
 
 
+def _resolve_cli_runtime(
+    *,
+    policy_path: Path | None,
+    offline: bool,
+    provider: str | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    api_key_env_var: str | None = None,
+    api_key_override: str | None = None,
+    env_file: Path | None = None,
+    delay: float | None = None,
+) -> tuple[RuntimeSettings, dict[str, Any]]:
+    """Resolve unified runtime settings and convert them to ``run_agent_loop`` kwargs."""
+    policy, kwargs = _policy_to_agent_kwargs(policy_path)
+    settings = resolve_runtime_settings(
+        provider=provider,
+        model=model,
+        base_url=base_url,
+        api_key_env_var=api_key_env_var,
+        api_key_override=api_key_override,
+        offline=offline,
+        step_delay=delay,
+        policy=policy,
+        policy_path=policy_path,
+        env_file=env_file,
+    )
+    kwargs.update(
+        {
+            "max_remediation_attempts": settings.max_remediation_attempts,
+            "token_budget": settings.token_budget,
+            "time_budget_seconds": settings.time_budget_seconds,
+            "repeated_tripwire_limit": settings.repeated_tripwire_limit,
+            "exploit_timeout": settings.exploit_timeout_seconds,
+            "test_timeout": settings.test_timeout_seconds,
+            "provider": provider,
+            "model": model,
+            "base_url": base_url,
+            "api_key_env_var": api_key_env_var,
+            "api_key_override": api_key_override or settings.api_key,
+            "env_file": env_file,
+            "policy_path": policy_path,
+        }
+    )
+    return settings, kwargs
+
+
+def _maybe_prompt_for_live_key(
+    settings: RuntimeSettings,
+    *,
+    offline: bool,
+    json_output: bool = False,
+    env_file: Path | None = None,
+) -> tuple[RuntimeSettings, str | None]:
+    """Prompt interactively in TTY for an API key when unconfigured, unless `--offline`."""
+    if (
+        offline
+        or json_output
+        or settings.offline_forced
+        or settings.live_llm_ready
+        or not settings.requires_api_key
+        or os.environ.get("NULLFORGE_NO_PROMPT", "").strip() == "1"
+        or not (sys.stdin.isatty() and stdout_console.is_terminal)
+    ):
+        return settings, None
+
+    stdout_console.print(
+        Panel.fit(
+            f"[yellow]No API key configured for provider[/yellow] [bold]{settings.provider}[/bold] "
+            f"([cyan]{settings.api_key_env_var}[/cyan]).\n"
+            "Paste an API key below for [green]LIVE LLM[/green] remediation, "
+            "or press [bold]Enter[/bold] to continue in [cyan]SCRIPTED PLANNER[/cyan] offline mode.\n"
+            "[dim]Tip: run `nullforge setup` anytime to configure OpenAI, Gemini, Groq, OpenRouter, or Ollama.[/dim]",
+            title="NullForge LLM Configuration",
+            border_style="cyan",
+        )
+    )
+    try:
+        entered = typer.prompt(
+            f"{settings.api_key_env_var} (Enter for offline SCRIPTED PLANNER)",
+            default="",
+            hide_input=True,
+            show_default=False,
+        ).strip()
+    except (EOFError, KeyboardInterrupt, typer.Abort):
+        return settings, None
+
+    if not entered:
+        return settings, None
+
+    try:
+        if typer.confirm("Save this API key to .env for future runs?", default=True):
+            saved_path = write_env_file(
+                {
+                    "NULLFORGE_PROVIDER": settings.provider,
+                    settings.api_key_env_var: entered,
+                },
+                env_file=env_file,
+            )
+            stdout_console.print(f"[green]Saved configuration to[/green] {saved_path}")
+    except (EOFError, KeyboardInterrupt, typer.Abort):
+        pass
+
+    updated = resolve_runtime_settings(
+        provider=settings.provider,
+        model=settings.model,
+        base_url=settings.base_url,
+        api_key_env_var=settings.api_key_env_var,
+        api_key_override=entered,
+        offline=offline,
+        step_delay=settings.step_delay,
+        policy_path=settings.policy_path,
+        env_file=env_file,
+        load_dotenv=False,
+    )
+    return updated, entered
+
+
 def _emit_requested_reports(
     *,
     trace_path: Path,
@@ -636,6 +771,7 @@ def _emit_requested_reports(
 @app.callback()
 def main_callback() -> None:
     """NullForge command-line interface."""
+    load_env_file()
 
 
 @app.command("run")
@@ -690,6 +826,29 @@ def run_command(
         Path | None,
         typer.Option("--policy", help="Path to nullforge.yml policy configuration."),
     ] = None,
+    provider: Annotated[
+        str | None,
+        typer.Option(
+            "--provider",
+            help="LLM provider preset (openai, gemini, groq, openrouter, ollama, custom).",
+        ),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Override LLM model identifier."),
+    ] = None,
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="Override OpenAI-compatible chat completions URL."),
+    ] = None,
+    api_key_env: Annotated[
+        str | None,
+        typer.Option("--api-key-env", help="Override environment variable holding the API key."),
+    ] = None,
+    env_file: Annotated[
+        Path | None,
+        typer.Option("--env-file", help="Path to .env file loaded on the trusted host."),
+    ] = None,
     report_html: Annotated[
         Path | None,
         typer.Option("--report-html", help="Export self-contained HTML audit dossier."),
@@ -713,8 +872,25 @@ def run_command(
         usage_prefix="run",
         error_code=1,
     )
-    _, agent_kwargs = _policy_to_agent_kwargs(policy_file)
-    planner_mode = _resolve_planner_mode(offline=offline)
+    settings, agent_kwargs = _resolve_cli_runtime(
+        policy_path=policy_file,
+        offline=offline,
+        provider=provider,
+        model=model,
+        base_url=base_url,
+        api_key_env_var=api_key_env,
+        env_file=env_file,
+        delay=delay,
+    )
+    settings, entered_key = _maybe_prompt_for_live_key(
+        settings,
+        offline=offline,
+        json_output=False,
+        env_file=env_file,
+    )
+    if entered_key:
+        agent_kwargs["api_key_override"] = entered_key
+    planner_mode = settings.planner_mode
     _render_run_started(payload, planner_mode=planner_mode)
 
     diffs: dict[str, str] = {}
@@ -996,6 +1172,29 @@ def demo_command(
         Path | None,
         typer.Option("--policy", help="Path to nullforge.yml policy configuration."),
     ] = None,
+    provider: Annotated[
+        str | None,
+        typer.Option(
+            "--provider",
+            help="LLM provider preset (openai, gemini, groq, openrouter, ollama, custom).",
+        ),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Override LLM model identifier."),
+    ] = None,
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="Override OpenAI-compatible chat completions URL."),
+    ] = None,
+    api_key_env: Annotated[
+        str | None,
+        typer.Option("--api-key-env", help="Override environment variable holding the API key."),
+    ] = None,
+    env_file: Annotated[
+        Path | None,
+        typer.Option("--env-file", help="Path to .env file loaded on the trusted host."),
+    ] = None,
     report_html: Annotated[
         Path | None,
         typer.Option("--report-html", help="Export self-contained HTML audit dossier."),
@@ -1019,8 +1218,25 @@ def demo_command(
         usage_prefix="demo",
         error_code=3,
     )
-    _, agent_kwargs = _policy_to_agent_kwargs(policy_file)
-    planner_mode = _resolve_planner_mode(offline=offline)
+    settings, agent_kwargs = _resolve_cli_runtime(
+        policy_path=policy_file,
+        offline=offline,
+        provider=provider,
+        model=model,
+        base_url=base_url,
+        api_key_env_var=api_key_env,
+        env_file=env_file,
+        delay=delay,
+    )
+    settings, entered_key = _maybe_prompt_for_live_key(
+        settings,
+        offline=offline,
+        json_output=json_output,
+        env_file=env_file,
+    )
+    if entered_key:
+        agent_kwargs["api_key_override"] = entered_key
+    planner_mode = settings.planner_mode
 
     if delay is None:
         effective_delay = 0.0 if (json_output or plain or not stdout_console.is_terminal) else 0.25
@@ -1512,12 +1728,244 @@ def mcp_command() -> None:
     mcp_main()
 
 
+def _configure_environment(
+    *,
+    provider: str | None,
+    model: str | None,
+    base_url: str | None,
+    api_key: str | None,
+    api_key_env_var: str | None,
+    env_file: Path | None,
+    non_interactive: bool,
+) -> None:
+    """Configure LLM provider, endpoint URL, model, and masked API key into `.env`."""
+    load_env_file(env_file)
+    available = ", ".join(PROVIDER_PRESETS.keys())
+
+    if non_interactive:
+        chosen_provider = (
+            provider or os.environ.get("NULLFORGE_PROVIDER", "openai")
+        ).strip().lower()
+    else:
+        default_provider = (
+            provider or os.environ.get("NULLFORGE_PROVIDER", "openai")
+        ).strip().lower()
+        if default_provider not in PROVIDER_PRESETS:
+            default_provider = "openai"
+        stdout_console.print(
+            Panel.fit(
+                f"Available providers: [cyan]{available}[/cyan]\n"
+                "[dim]Keys are written atomically to `.env` on the trusted host "
+                "(blocked inside Zero-Trust sandboxes).[/dim]",
+                title="NullForge Setup",
+                border_style="cyan",
+            )
+        )
+        chosen_provider = (
+            provider
+            if provider is not None
+            else typer.prompt("Provider", default=default_provider)
+        ).strip().lower()
+
+    if chosen_provider not in PROVIDER_PRESETS:
+        _render_cli_error(
+            title="Invalid Provider",
+            reason=f"Unsupported provider {chosen_provider!r}. Choose from: {available}.",
+            usage="nullforge setup --provider openai",
+        )
+        raise typer.Exit(code=2)
+
+    preset = PROVIDER_PRESETS[chosen_provider]
+    chosen_model = (
+        model
+        if model is not None
+        else (
+            preset.default_model
+            if non_interactive
+            else typer.prompt("Model", default=preset.default_model)
+        )
+    ).strip() or preset.default_model
+
+    chosen_base_url = (
+        base_url
+        if base_url is not None
+        else (
+            preset.base_url
+            if non_interactive
+            else typer.prompt("API Base URL", default=preset.base_url)
+        )
+    ).strip() or preset.base_url
+
+    try:
+        validated_url = validate_llm_endpoint_url(
+            chosen_base_url,
+            allow_local_http_dev=preset.allow_local_http or chosen_base_url.startswith("http://"),
+        )
+    except ValueError as exc:
+        _render_cli_error(
+            title="Invalid Endpoint URL",
+            reason=str(exc),
+            usage="Provide an https:// endpoint or a local loopback http://127.0.0.1 URL for Ollama.",
+        )
+        raise typer.Exit(code=2) from exc
+
+    chosen_key_env = (api_key_env_var or preset.api_key_env_var).strip() or preset.api_key_env_var
+    chosen_key = api_key.strip() if api_key is not None else ""
+    if api_key is None and not non_interactive and preset.requires_api_key:
+        existing_set = bool(os.environ.get(chosen_key_env, "").strip())
+        prompt_label = (
+            f"{chosen_key_env} (Enter to keep existing)"
+            if existing_set
+            else f"{chosen_key_env} (hidden, Enter to skip)"
+        )
+        chosen_key = typer.prompt(
+            prompt_label,
+            default="",
+            hide_input=True,
+            show_default=False,
+        ).strip()
+
+    updates: dict[str, str] = {
+        "NULLFORGE_PROVIDER": chosen_provider,
+        "NULLFORGE_MODEL": chosen_model,
+        "NULLFORGE_BASE_URL": validated_url,
+        "NULLFORGE_API_KEY_ENV": chosen_key_env,
+    }
+    if chosen_key:
+        updates[chosen_key_env] = chosen_key
+
+    written_path = write_env_file(updates, env_file=env_file)
+
+    key_configured = bool(chosen_key or os.environ.get(chosen_key_env, "").strip())
+    key_summary = (
+        "Not required (local loopback)"
+        if not preset.requires_api_key
+        else ("[MASKED] configured" if key_configured else "Not set (offline SCRIPTED PLANNER active)")
+    )
+    summary_table = Table(title="NullForge Configuration Saved", expand=True)
+    summary_table.add_column("Setting", style="cyan", no_wrap=True)
+    summary_table.add_column("Value", style="white")
+    summary_table.add_row("Env File", str(written_path))
+    summary_table.add_row("Provider", f"{preset.display_name} ({chosen_provider})")
+    summary_table.add_row("Model", chosen_model)
+    summary_table.add_row("Base URL", validated_url)
+    summary_table.add_row("API Key Env Var", chosen_key_env)
+    summary_table.add_row("API Key Status", key_summary)
+    stdout_console.print(summary_table)
+
+
+@app.command("setup")
+def setup_command(
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", help="Provider preset (openai, gemini, groq, openrouter, ollama, custom)."),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="LLM model identifier."),
+    ] = None,
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="OpenAI-compatible chat completions URL."),
+    ] = None,
+    api_key: Annotated[
+        str | None,
+        typer.Option("--api-key", help="API key value (avoid shell history in shared environments; omit to prompt securely)."),
+    ] = None,
+    api_key_env: Annotated[
+        str | None,
+        typer.Option("--api-key-env", help="Environment variable name to store the key under."),
+    ] = None,
+    env_file: Annotated[
+        Path | None,
+        typer.Option("--env-file", help="Target .env file path (defaults to ./.env)."),
+    ] = None,
+    non_interactive: Annotated[
+        bool,
+        typer.Option("--non-interactive", help="Skip interactive prompts and apply flags/defaults directly."),
+    ] = False,
+) -> None:
+    """Interactive setup wizard for LLM provider, model, endpoint, and `.env` API key."""
+    _configure_environment(
+        provider=provider,
+        model=model,
+        base_url=base_url,
+        api_key=api_key,
+        api_key_env_var=api_key_env,
+        env_file=env_file,
+        non_interactive=non_interactive,
+    )
+
+
+@app.command("init")
+def init_command(
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", help="Provider preset (openai, gemini, groq, openrouter, ollama, custom)."),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="LLM model identifier."),
+    ] = None,
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="OpenAI-compatible chat completions URL."),
+    ] = None,
+    api_key: Annotated[
+        str | None,
+        typer.Option("--api-key", help="API key value (omit to prompt securely)."),
+    ] = None,
+    api_key_env: Annotated[
+        str | None,
+        typer.Option("--api-key-env", help="Environment variable name to store the key under."),
+    ] = None,
+    env_file: Annotated[
+        Path | None,
+        typer.Option("--env-file", help="Target .env file path (defaults to ./.env)."),
+    ] = None,
+    non_interactive: Annotated[
+        bool,
+        typer.Option("--non-interactive", help="Skip interactive prompts and apply flags/defaults directly."),
+    ] = False,
+) -> None:
+    """Alias for ``nullforge setup``."""
+    _configure_environment(
+        provider=provider,
+        model=model,
+        base_url=base_url,
+        api_key=api_key,
+        api_key_env_var=api_key_env,
+        env_file=env_file,
+        non_interactive=non_interactive,
+    )
+
+
 @app.command("doctor")
 def doctor_command(
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Emit machine-readable diagnostic report."),
     ] = False,
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", help="Check runtime resolution against a specific provider."),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Check runtime resolution against a specific model."),
+    ] = None,
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="Check runtime resolution against a specific base URL."),
+    ] = None,
+    api_key_env: Annotated[
+        str | None,
+        typer.Option("--api-key-env", help="Check runtime resolution against a specific key env var."),
+    ] = None,
+    env_file: Annotated[
+        Path | None,
+        typer.Option("--env-file", help="Load a specific .env file before running diagnostics."),
+    ] = None,
 ) -> None:
     """Check Python version, packages, container runtimes, LLM config, fixtures, and TTY."""
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
@@ -1541,15 +1989,26 @@ def doctor_command(
 
     bins = {name: shutil.which(name) for name in ("git", "node", "docker", "podman", "bwrap")}
     runtime_info = detect_sandbox_runtime(verify_daemon=True)
-    api_key_set = bool(os.environ.get("OPENAI_API_KEY", "").strip())
 
     policy_status = "OK"
     policy_path: str | None = None
+    loaded_policy: NullForgePolicy | None = None
     try:
-        pol = load_policy()
-        policy_path = pol.source_path
+        loaded_policy = load_policy()
+        policy_path = loaded_policy.source_path
     except Exception as exc:  # noqa: BLE001
         policy_status = f"ERROR: {exc}"
+
+    settings = resolve_runtime_settings(
+        provider=provider,
+        model=model,
+        base_url=base_url,
+        api_key_env_var=api_key_env,
+        policy=loaded_policy,
+        env_file=env_file,
+    )
+    api_key_set = bool(settings.api_key)
+    live_ready = settings.live_llm_ready
 
     root = _resolve_project_root()
     fixtures_dir = root / "fixtures"
@@ -1567,10 +2026,16 @@ def doctor_command(
         "binaries": bins,
         "sandbox": runtime_info,
         "llm": {
-            "openai_api_key_set": api_key_set,
-            "default_planner_mode": "LIVE LLM" if api_key_set else "SCRIPTED PLANNER (offline)",
-            "model": os.environ.get("NULLFORGE_MODEL", "gpt-4o-mini"),
-            "base_url": os.environ.get("NULLFORGE_BASE_URL", "https://api.openai.com/v1/chat/completions"),
+            "provider": settings.provider,
+            "api_key_env_var": settings.api_key_env_var,
+            "api_key_set": api_key_set,
+            "openai_api_key_set": bool(os.environ.get("OPENAI_API_KEY", "").strip()),
+            "live_llm_ready": live_ready,
+            "requires_api_key": settings.requires_api_key,
+            "default_planner_mode": settings.planner_mode if live_ready else "SCRIPTED PLANNER (offline)",
+            "model": settings.model,
+            "base_url": settings.base_url,
+            "env_file": settings.env_file,
         },
         "policy": {"status": policy_status, "source": policy_path},
         "fixtures": fixtures,
@@ -1604,10 +2069,25 @@ def doctor_command(
             "[yellow]WEAK ISOLATION[/yellow]" if runtime_info["weak_isolation"] else "[green]HARDENED[/green]"
         )
         table.add_row("Sandbox Mode", sb_badge, str(runtime_info["label"]))
+        if live_ready:
+            llm_detail = (
+                f"{settings.provider} | model={settings.model} | "
+                f"{'local loopback' if not settings.requires_api_key else f'{settings.api_key_env_var} configured'}"
+            )
+        else:
+            llm_detail = (
+                f"{settings.provider} | {settings.api_key_env_var} unset "
+                "(offline scripted mode; run `nullforge setup`)"
+            )
         table.add_row(
             "Planner Mode",
-            "[green]LIVE LLM[/green]" if api_key_set else "[yellow]OFFLINE SCRIPTED[/yellow]",
-            "OPENAI_API_KEY configured" if api_key_set else "OPENAI_API_KEY unset (offline scripted mode active)",
+            "[green]LIVE LLM[/green]" if live_ready else "[yellow]OFFLINE SCRIPTED[/yellow]",
+            llm_detail,
+        )
+        table.add_row(
+            "Env File (.env)",
+            "[green]FOUND[/green]" if settings.env_file else "[dim]NONE[/dim]",
+            settings.env_file or "(none loaded; run `nullforge setup` to create)",
         )
         table.add_row(
             "Policy (nullforge.yml)",

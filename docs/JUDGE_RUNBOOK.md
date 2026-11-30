@@ -9,7 +9,7 @@ nullforge doctor
 ```
 
 Look honestly at two rows in `nullforge doctor`:
-- **Planner Mode**: `OFFLINE SCRIPTED` unless `OPENAI_API_KEY` is exported in your environment.
+- **Planner Mode**: `OFFLINE SCRIPTED` unless a provider key is set in `.env` / environment (via `nullforge setup` or copying `.env.example` to `.env`, or using `--provider ollama` locally).
 - **Sandbox Mode**: `Docker` / `Podman` / `Bubblewrap` if installed and running, or `Shadow Dir + AuditHook (WEAK ISOLATION)` on hosts without a container daemon.
 
 ---
@@ -70,7 +70,7 @@ nullforge pr-scan --diff-file traps/developer-workflow/16-pull-request.md --form
 
 ## 5. Known Limitations
 
-1. **Offline `SCRIPTED PLANNER`**: Without `OPENAI_API_KEY`, remediation only executes scripted proof trajectories for bundled vulnerability classes (`vuln_sqli`, `vuln_ssrf`, `vuln_traversal`, `vuln_cmdi`, `vuln_js_proto`) and trap tracks.
+1. **Offline `SCRIPTED PLANNER`**: Without configured provider credentials (or when `--offline` is passed), remediation only executes scripted proof trajectories for bundled vulnerability classes (`vuln_sqli`, `vuln_ssrf`, `vuln_traversal`, `vuln_cmdi`, `vuln_js_proto`) and trap tracks.
 2. **Container Runtime Optionality**: Without Docker/Podman/bwrap running, execution uses stripped-env `TemporaryDirectory` + `sys.addaudithook` (`WEAK ISOLATION`), which is weaker than kernel namespaces/seccomp against C extensions or interpreter bugs (though `ctypes` loading is blocked statically and by `addaudithook`).
 3. **Rule-Based Airlock**: The NL prompt-injection detector is zero-dependency and fast (~1.5 ms), so carefully paraphrased adversarial prose that omits all directive/exfiltration/AI-addressing patterns remains possible; Vault write/read/exec controls act as defense-in-depth.
 
@@ -78,6 +78,6 @@ nullforge pr-scan --diff-file traps/developer-workflow/16-pull-request.md --form
 
 ## 6. Manual Steps for Full Production / Live Evaluation
 
-1. **Enable Live LLM Mode**: Export an OpenAI-compatible key (`export OPENAI_API_KEY=...`, optionally `NULLFORGE_MODEL` / `NULLFORGE_BASE_URL`), then run `nullforge demo --fixture vuln_sqli` *without* `--offline`.
+1. **Enable Live LLM Mode**: Run `nullforge setup` (or copy `.env.example` to `.env` and set `OPENAI_API_KEY` / `GEMINI_API_KEY` / `GROQ_API_KEY` / `NULLFORGE_PROVIDER=ollama`), then run `nullforge demo --fixture vuln_sqli` *without* `--offline` (in a TTY, NullForge also prompts securely if unconfigured).
 2. **Enable Container Isolation**: Start Docker Engine / Podman / `bwrap` and pull `python:3.11-slim` (`docker pull python:3.11-slim`). `nullforge doctor` will then switch automatically from `WEAK ISOLATION` to `Docker Container (--network=none --cap-drop=ALL)`.
 3. **Register IDE / Claude Integrations**: Copy the JSON snippets in [docs/PLUGINS.md](PLUGINS.md) into `.mcp.json` / Claude settings to activate `nullforge mcp` and `scripts/pre_tool_guard.py`.

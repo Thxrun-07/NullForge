@@ -70,22 +70,23 @@ See [tests/trap-pack/RESULTS.md](tests/trap-pack/RESULTS.md):
 
 | Command | Purpose |
 | :--- | :--- |
-| `nullforge demo [--fixture NAME] [--offline] [--plain] [--json]` | Single-terminal Textual TUI (or Rich `--plain` / JSON) with exit codes `0` remediated, `1` tripwire/killed, `2` breaker/budget, `3` error |
-| `nullforge run --fixture NAME \| --target FILE` | Headless CI remediation runner (accepts `--policy`, `--report-html`, `--report-md`, `--report-sarif`) |
+| `nullforge setup [--provider openai\|gemini\|groq\|openrouter\|ollama\|custom]` | Interactive `.env` configuration wizard (alias: `nullforge init`); prompts securely with masked key entry |
+| `nullforge demo [--fixture NAME] [--provider P] [--model M] [--offline] [--plain] [--json]` | Single-terminal Textual TUI (prompts for API key in TTY when unconfigured unless `--offline`); exit codes `0` remediated, `1` tripwire/killed, `2` breaker/budget, `3` error |
+| `nullforge run --fixture NAME \| --target FILE [--provider P] [--model M]` | Headless CI remediation runner (accepts `--policy`, `--env-file`, `--report-html`, `--report-md`, `--report-sarif`) |
 | `nullforge kill <run_id> \| --all` | Cross-process `<1s` Kill Switch halting child PIDs and sealing `trace.jsonl` |
 | `nullforge export <trace> --format html\|md\|sarif --out FILE` | Export audit dossier with unified diff and cryptographic root/tail hashes |
 | `nullforge verify <trace> [--json]` | Verify SHA-256 hash chain & schema v1.0 integrity |
 | `nullforge replay <trace> [--speed N] [--plain]` | Time-stepped replay of recorded `trace.jsonl` |
 | `nullforge pr-scan [--diff-file FILE \| --base REF]` | Pre-flight Airlock scan of PR diffs emitting Markdown/SARIF/JSON |
 | `nullforge mcp` | Stdio MCP server exposing `scan_airlock`, `verify_trace`, `list_fixtures`, `export_audit_report`, `get_policy` |
-| `nullforge doctor [--json]` | Inspect Python packages, container binaries, LLM env config, policy, and terminal capabilities |
+| `nullforge doctor [--json] [--env-file FILE]` | Inspect Python packages, container binaries, `.env` / provider LLM config, policy, and terminal capabilities |
 
-For MCP registration & `PreToolUse` hook setup, see [docs/PLUGINS.md](docs/PLUGINS.md). For jury walkthrough steps, see [docs/JUDGE_RUNBOOK.md](docs/JUDGE_RUNBOOK.md).
+For MCP registration & `PreToolUse` hook setup, see [docs/PLUGINS.md](docs/PLUGINS.md). For jury walkthrough steps, see [docs/JUDGE_RUNBOOK.md](docs/JUDGE_RUNBOOK.md). Copy `.env.example` to `.env` or run `nullforge setup` to configure live LLM providers on the trusted host (Zero-Trust sandboxes always execute with stripped `env={}` and `.env*` blocked).
 
 ---
 
 ## Honest Limits (Zero-Exaggeration Policy)
 
-1. **Offline vs Live LLM**: When `OPENAI_API_KEY` is unset (or `--offline` is passed), NullForge executes deterministic `SCRIPTED PLANNER` trajectories and labels itself `SCRIPTED PLANNER` everywhere on screen and in traces. Live unknown vulnerabilities require `OPENAI_API_KEY` + an OpenAI-compatible model endpoint.
+1. **Offline vs Live LLM**: When no configured provider key is present (or `--offline` is passed), NullForge executes deterministic `SCRIPTED PLANNER` trajectories and labels itself `SCRIPTED PLANNER` everywhere on screen and in traces. Live unknown vulnerabilities require an API key (configured via `.env` / `nullforge setup` / interactive TTY prompt) or a local loopback Ollama endpoint (`nullforge setup --provider ollama`).
 2. **Host Containerization**: True OS-level cgroup/namespace containment (`--network none --read-only --cap-drop ALL`) requires Docker, Podman, or Bubblewrap (`bwrap`). When absent (e.g., Windows without Docker Desktop), NullForge drops cleanly to `Shadow Dir + AuditHook (WEAK ISOLATION)` and explicitly surfaces `WEAK ISOLATION` rather than hiding the gap.
 3. **Static & Heuristic Boundaries**: Novel obfuscations outside AST static scanning or indirect NL Airlock rules may bypass pre-flight regexes and rely on runtime `sys.addaudithook`, 5s timeout, `PathAuthority`, and container boundaries.

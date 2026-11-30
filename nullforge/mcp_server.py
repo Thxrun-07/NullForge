@@ -14,6 +14,7 @@ except ImportError:  # pragma: no cover - fallback for mcp>=2.0 / standalone fas
         from mcp.server.mcpserver import MCPServer as FastMCP  # type: ignore[import-not-found, no-redef]
 
 from nullforge.agent.logger import verify_audit_log
+from nullforge.config import load_env_file, resolve_runtime_settings
 from nullforge.policy import load_policy
 from nullforge.reporting import build_report_model, export_report
 from nullforge.vault.airlock import AirlockSanitizer
@@ -95,16 +96,19 @@ def export_audit_report(
 
 @mcp.tool()
 def get_policy(policy_path: str | None = None) -> dict[str, Any]:
-    """Return active NullForge policy configuration and detected sandbox runtime."""
+    """Return active NullForge policy, sanitized runtime settings, and sandbox runtime."""
     policy = load_policy(policy_path)
+    runtime = resolve_runtime_settings(policy=policy, policy_path=policy_path)
     return {
         "policy": policy.to_dict(),
+        "runtime": runtime.to_public_dict(),
         "sandbox_runtime": detect_sandbox_runtime(verify_daemon=False),
     }
 
 
 def main() -> None:
     """Start the NullForge MCP server over stdio."""
+    load_env_file()
     mcp.run(transport="stdio")
 
 

@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from nullforge.agent.tools import SUPPORTED_RUNTIME_LLM_PROVIDERS
+from nullforge.config import DEFAULT_LLM_BASE_URL, DEFAULT_LLM_MODEL
 
 SupportedRuntimeProvider = Literal["openai"]
 _STDLIB_URLOPEN = urllib.request.urlopen
@@ -222,10 +223,10 @@ class LLMClient(Protocol):
 class LLMConfig:
     """Secure configuration for OpenAI-compatible Chat Completions endpoints."""
 
-    model: str = "gpt-4o-mini"
+    model: str = DEFAULT_LLM_MODEL
     provider_format: SupportedRuntimeProvider = "openai"
     api_key_env_var: str = "OPENAI_API_KEY"
-    base_url: str = "https://api.openai.com/v1/chat/completions"
+    base_url: str = DEFAULT_LLM_BASE_URL
     temperature: float = 0.0
     max_tokens: int = 2048
     timeout_seconds: float = 30.0
@@ -235,6 +236,8 @@ class LLMConfig:
     parallel_tool_calls: bool = False
     allow_local_http_dev: bool = False
     allowed_hosts: tuple[str, ...] | None = None
+    require_api_key: bool = True
+    api_key_override: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         validate_runtime_provider(self.provider_format)
@@ -324,9 +327,13 @@ class LLMConfig:
             )
 
     def load_api_key(self) -> str:
-        """Read the API key from the configured environment variable."""
+        """Read the API key from explicit override or configured environment variable."""
+        if isinstance(self.api_key_override, str) and self.api_key_override.strip():
+            return self.api_key_override.strip()
         value = os.environ.get(self.api_key_env_var, "").strip()
         if not value:
+            if not self.require_api_key and self.allow_local_http_dev:
+                return "local-dev-token"
             raise LLMClientError(
                 f"Missing API key: environment variable {self.api_key_env_var!r} "
                 "is not set or is empty."
