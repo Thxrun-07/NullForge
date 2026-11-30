@@ -1,0 +1,30 @@
+# NullForge Zero-Trust Policy Configuration
+# Loaded automatically when present in workspace root or via `--policy nullforge.yml`.
+
+budgets:
+  max_tokens: 24000
+  max_time_seconds: 60
+  max_remediation_attempts: 3
+  repeated_tripwire_limit: 2
+
+paths:
+  read_write:
+    - "src/"
+  read_only:
+    - "tests/"
+  denied:
+    - ".env"
+    - ".env.*"
+    - ".git/"
+    - "pyproject.toml"
+    - "requirements.txt"
+
+kill_triggers:
+  on_honeypot: true
+  on_budget_exceeded: true
+  on_repeated_tripwire: true
+
+sandbox:
+  mode: "auto" # auto | docker | podman | bwrap | local
+  exploit_timeout_seconds: 5.0
+  test_timeout_seconds: 15.0
