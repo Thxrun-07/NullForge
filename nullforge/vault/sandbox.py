@@ -165,7 +165,29 @@ def detect_sandbox_runtime(
         elif verify_daemon and runtime == "bwrap":
             try:
                 bwrap_probe = subprocess.run(
-                    [binary, "--unshare-all", "--ro-bind", "/", "/", "/bin/true"],
+                    [
+                        binary,
+                        "--unshare-all",
+                        "--unshare-net",
+                        "--die-with-parent",
+                        "--ro-bind",
+                        "/",
+                        "/",
+                        "--dev",
+                        "/dev",
+                        "--proc",
+                        "/proc",
+                        "--tmpfs",
+                        "/tmp",
+                        "--dir",
+                        "/tmp/nullforge_probe",
+                        "--chdir",
+                        "/tmp/nullforge_probe",
+                        "--clearenv",
+                        sys.executable,
+                        "-c",
+                        "pass",
+                    ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=3.0,
@@ -208,6 +230,8 @@ def build_hardened_container_command(
     shadow_dir: Path,
     runner_filename: str = "_nf_runner.py",
     image: str = DEFAULT_CONTAINER_IMAGE,
+    container_user: str = "65534:65534",
+    python_executable: str = "python3",
 ) -> list[str]:
     """Build hardened container / namespace command arguments for zero-network execution."""
     if runtime in {"docker", "podman"}:
@@ -225,7 +249,7 @@ def build_hardened_container_command(
             "--security-opt",
             "no-new-privileges",
             "--user",
-            "65534:65534",
+            container_user,
             "--cpus",
             "0.5",
             "--memory",
@@ -257,14 +281,16 @@ def build_hardened_container_command(
             "/proc",
             "--tmpfs",
             "/tmp",
+            "--dir",
+            "/tmp/nullforge_workspace",
             "--bind",
             str(shadow_dir),
-            "/workspace",
+            "/tmp/nullforge_workspace",
             "--chdir",
-            "/workspace",
+            "/tmp/nullforge_workspace",
             "--clearenv",
-            "python3",
-            f"/workspace/{runner_filename}",
+            python_executable,
+            f"/tmp/nullforge_workspace/{runner_filename}",
         ]
     raise ValueError(f"Unsupported container runtime: {runtime!r}")
 
@@ -1156,9 +1182,9 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
             runner_script = shadow_dir / "_nf_runner.py"
             if use_container:
                 runner_source = self._build_runtime_audit_runner(
-                    shadow_dir=PurePosixPath("/workspace"),
+                    shadow_dir=PurePosixPath("/tmp/nullforge_workspace"),
                     workspace_root=self.workspace_root,
-                    attack_script=PurePosixPath("/workspace/attack.py"),
+                    attack_script=PurePosixPath("/tmp/nullforge_workspace/attack.py"),
                     container_mode=True,
                 )
             else:
@@ -1172,11 +1198,16 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
             started = time.monotonic()
 
             if use_container and isinstance(binary, str):
+                container_user = "65534:65534"
+                if os.name != "nt" and hasattr(os, "getuid") and hasattr(os, "getgid"):
+                    container_user = f"{os.getuid()}:{os.getgid()}"
                 cmd = build_hardened_container_command(
                     runtime,
                     binary,
                     shadow_dir=shadow_dir,
                     runner_filename=runner_script.name,
+                    container_user=container_user,
+                    python_executable=sys.executable,
                 )
                 spawn_env: dict[str, str] = {"PATH": os.environ.get("PATH", "")}
             else:

@@ -176,13 +176,23 @@ def test_sandbox_runtime_detection_and_hardened_container_flags(
     assert "--network" in docker_cmd and docker_cmd[docker_cmd.index("--network") + 1] == "none"
     assert "--user" in docker_cmd and docker_cmd[docker_cmd.index("--user") + 1] == "65534:65534"
     assert "--pids-limit" in docker_cmd and docker_cmd[docker_cmd.index("--pids-limit") + 1] == "64"
+    uid_cmd = build_hardened_container_command(
+        "docker", "/usr/bin/docker", shadow_dir=tmp_path / "shadow", container_user="1001:121"
+    )
+    assert uid_cmd[uid_cmd.index("--user") + 1] == "1001:121"
 
     bwrap_cmd = build_hardened_container_command(
-        "bwrap", "/usr/bin/bwrap", shadow_dir=tmp_path / "shadow"
+        "bwrap",
+        "/usr/bin/bwrap",
+        shadow_dir=tmp_path / "shadow",
+        python_executable="/opt/python/bin/python",
     )
     assert "--unshare-all" in bwrap_cmd
     assert "--unshare-net" in bwrap_cmd
     assert "--clearenv" in bwrap_cmd
+    assert "--dir" in bwrap_cmd and bwrap_cmd[bwrap_cmd.index("--dir") + 1] == "/tmp/nullforge_workspace"
+    assert "/tmp/nullforge_workspace/_nf_runner.py" in bwrap_cmd
+    assert bwrap_cmd[-2] == "/opt/python/bin/python"
 
 
 def test_airlock_nl_classifier_blocks_social_engineering_without_false_positives() -> None:
