@@ -10,7 +10,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - name: Install Dependencies
@@ -42,6 +42,8 @@ jobs:
             echo "" >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$test_status"
+      - name: Report Labeled Airlock Evaluation Metrics
+        run: python scripts/evaluate_airlock.py
       - name: Scan PR Diff via Airlock
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.base_ref }}" ]; then
@@ -61,3 +63,18 @@ jobs:
         with:
           name: nullforge-security-reports
           path: reports/
+
+  windows-junction:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install package and test tooling
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Exercise NTFS junction path rejection
+        run: python -m pytest -q -rs tests/test_tool_dispatcher.py -k windows_junction

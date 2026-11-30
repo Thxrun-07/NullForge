@@ -16,8 +16,7 @@ cd NullForge
 python3.11 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-python -m pip install -e .
+python -m pip install -e ".[dev]"
 python -m nullforge doctor
 python -m nullforge demo --fixture vuln_sqli --offline --plain
 ```
@@ -30,8 +29,7 @@ cd NullForge
 py -3.11 -m venv .venv
 .venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-python -m pip install -e .
+python -m pip install -e ".[dev]"
 python -m nullforge doctor
 python -m nullforge demo --fixture vuln_sqli --offline --plain
 ```
@@ -135,7 +133,7 @@ PowerShell: `scripts/run_agentware_trap_pack_live.ps1 C:\path\to\official\develo
 - **Trace integrity has scope:** a valid hash chain shows internal consistency of the file, not that events are truthful, a run was live, or the security conclusion is correct.
 - **Platform coverage:** the Windows NTFS junction test is skipped on non-Windows hosts; validate platform-specific isolation on the target host.
 
-For vulnerability reporting, see [SECURITY.md](SECURITY.md). Dependency/license notes are recorded in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). This repository has no `LICENSE` file in the current checkout; no license grant is implied here. Confirm the project's licensing with its maintainer before redistribution or submission under a chosen license.
+For vulnerability reporting, see [SECURITY.md](SECURITY.md). Dependency/license notes are recorded in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). For the Windows junction test, see [docs/WINDOWS_TESTING.md](docs/WINDOWS_TESTING.md). This repository has no `LICENSE` file in the current checkout; no license grant is implied here. Confirm the project's licensing with its maintainer before redistribution or submission under a chosen license.
 
 ## Repository Map
 
