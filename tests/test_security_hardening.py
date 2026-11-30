@@ -138,6 +138,23 @@ def test_runtime_audit_hook_blocks_broad_filesystem_mutations(
     assert not target.exists()
 
 
+def test_sandbox_subprocess_output_is_drained_and_bounded(tmp_path: Path) -> None:
+    """Large stdout and stderr are drained without unbounded parent-side capture."""
+    ws = _make_ws(tmp_path / "ws")
+    sandbox = EphemeralSandbox(ws, PathAuthority(ws), sandbox_mode="local")
+    result = sandbox.execute_exploit(
+        "import sys\n"
+        "sys.stdout.write('O' * 250000)\n"
+        "sys.stderr.write('E' * 250000)\n",
+        static_guard=False,
+    )
+    assert result["exit_code"] == 0
+    assert len(result["stdout"]) < 66 * 1024
+    assert len(result["stderr"]) < 66 * 1024
+    assert "subprocess output truncated" in result["stdout"]
+    assert "subprocess output truncated" in result["stderr"]
+
+
 def test_runtime_audit_hook_blocks_direct_posixsubprocess_fork_exec(
     tmp_path: Path,
 ) -> None:

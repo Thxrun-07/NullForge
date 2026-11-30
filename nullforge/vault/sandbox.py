@@ -18,6 +18,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -37,6 +38,9 @@ _BLOCKED_MODULES: frozenset[str] = frozenset(
         "pty",
     }
 )
+
+_MAX_CAPTURED_OUTPUT_CHARS = 64 * 1024
+_OUTPUT_TRUNCATION_MARKER = "\n[NullForge: subprocess output truncated]\n"
 
 _OS_SECRET_ATTRS: frozenset[str] = frozenset(
     {
@@ -1046,6 +1050,7 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "text": True,
+            "errors": "replace",
         }
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -1054,8 +1059,8 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
         return kwargs
 
     @staticmethod
-    def _terminate_process_group(proc: subprocess.Popen[str]) -> tuple[str, str]:
-        """Kill process / process group cleanly across POSIX and Windows and drain output."""
+    def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+        """Kill a process group; output readers are drained separately with bounded capture."""
         if os.name == "nt":
             try:
                 subprocess.run(
@@ -1090,19 +1095,13 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
                 except OSError:
                     pass
         try:
-            out, err = proc.communicate(timeout=2.0)
-        except subprocess.TimeoutExpired:
+            proc.wait(timeout=2.0)
+        except (subprocess.TimeoutExpired, OSError):
             try:
                 proc.kill()
-            except OSError:
-                pass
-            try:
-                out, err = proc.communicate(timeout=2.0)
+                proc.wait(timeout=2.0)
             except (subprocess.TimeoutExpired, OSError):
-                out, err = "", ""
-        except OSError:
-            out, err = "", ""
-        return out or "", err or ""
+                pass
 
     @staticmethod
     def _copytree_ignore_unsafe_symlinks(src_root: Path):
@@ -1134,13 +1133,43 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
         *,
         timeout: float,
     ) -> tuple[int, str, str, bool]:
-        """Poll a subprocess up to ``timeout`` seconds while respecting Kill Switch (<50ms)."""
+        """Poll a subprocess and drain its pipes while retaining at most 64 KiB per stream."""
+        captures: dict[str, list[str]] = {"stdout": [], "stderr": []}
+        lengths = {"stdout": 0, "stderr": 0}
+        truncated = {"stdout": False, "stderr": False}
+
+        def _drain(stream: Any, name: str) -> None:
+            if stream is None:
+                return
+            try:
+                while chunk := stream.read(8192):
+                    available = max(0, _MAX_CAPTURED_OUTPUT_CHARS - lengths[name])
+                    if available:
+                        captures[name].append(chunk[:available])
+                    lengths[name] += len(chunk)
+                    if len(chunk) > available:
+                        truncated[name] = True
+            except (OSError, ValueError):
+                return
+
+        readers = [
+            threading.Thread(target=_drain, args=(proc.stdout, "stdout"), daemon=True),
+            threading.Thread(target=_drain, args=(proc.stderr, "stderr"), daemon=True),
+        ]
+        for reader in readers:
+            reader.start()
+
+        def _output(name: str) -> str:
+            text = "".join(captures[name])
+            return text + (_OUTPUT_TRUNCATION_MARKER if truncated[name] else "")
+
         if self.kill_controller is not None:
             self.kill_controller.register_process(proc)
 
         deadline = time.monotonic() + timeout
         try:
-            while True:
+            timed_out = False
+            while proc.poll() is None:
                 if self.kill_controller is not None and self.kill_controller.is_killed():
                     self._terminate_process_group(proc)
                     reason = getattr(self.kill_controller, "reason", None) or "KILLED_BY_OPERATOR"
@@ -1150,18 +1179,19 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
                         severity="CRITICAL",
                     )
 
-                ret = proc.poll()
-                if ret is not None:
-                    out, err = proc.communicate()
-                    return int(ret), out or "", err or "", False
-
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    out, err = self._terminate_process_group(proc)
-                    return -9, out, err, True
-
+                    timed_out = True
+                    self._terminate_process_group(proc)
+                    break
                 time.sleep(min(0.04, remaining))
+
+            for reader in readers:
+                reader.join(timeout=2.5)
+            return int(proc.returncode if proc.returncode is not None else -9), _output("stdout"), _output("stderr"), timed_out
         finally:
+            for reader in readers:
+                reader.join(timeout=2.5)
             if self.kill_controller is not None:
                 self.kill_controller.unregister_process(proc)
 
