@@ -6,7 +6,8 @@ NullForge provides deterministic defenses and an auditable remediation workflow 
 
 ## Current evidence (repository state as of 2026-11-30)
 
-- **Tests:** the latest full local run after the P0 hardening work reported `193 passed, 1 skipped, 271 subtests passed`. The skip is the Windows NTFS junction test on a non-Windows host. Re-run after any later changes; this is not a CI result.
+- **Tests:** latest full local run on 2026-11-30 reported `194 passed, 1 skipped, 271 subtests passed`. The skip is the Windows NTFS junction test on a non-Windows host. Re-run after any later changes; this is not a CI result.
+- **Quick Start timing:** a fresh local clone plus new Python 3.11 virtualenv, editable dev install, `doctor --json`, and offline SQLi demo took about 25 seconds on this Linux workspace (package cache warm). Doctor reported `core_ready: true`, `SCRIPTED PLANNER (offline)`, and `Shadow Dir + AuditHook (WEAK ISOLATION)`. This is not a second-machine/public-clone result.
 - **Airlock:** `python scripts/evaluate_airlock.py` evaluates `tests/data/airlock_eval.jsonl` (82 hand-labeled samples). Latest measurement: TP 40, FP 0, TN 40, FN 2; precision 1.000, recall 0.952, F1 0.976, accuracy 0.976. The two evasive false negatives remain in the corpus. This is a small curated regression set, not an external benchmark or a real-world rate.
 - **Local sandbox:** regression coverage exercises direct `fork_exec` import rejection, multiple filesystem mutation escapes, output capture bounds, cleanup, and kill-switch behavior. The Python audit-hook fallback remains **WEAK ISOLATION**.
 - **Historical Trap Pack traces:** `tests/trap-pack/traces/run-16.jsonl` through `run-18.jsonl` are scripted planner artifacts. They are not live-model results. The official vendor samples are not included in this checkout.
