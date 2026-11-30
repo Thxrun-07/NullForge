@@ -352,6 +352,17 @@ def _render_run_started(payload: dict[str, Any], *, planner_mode: str | None = N
             border_style="cyan",
         )
     )
+    runtime_info = detect_sandbox_runtime()
+    if runtime_info.get("weak_isolation"):
+        stderr_console.print(
+            Panel(
+                "Local Shadow Directory + audit-hook mode is WEAK ISOLATION, not an OS/container "
+                "security boundary. Do not treat it as safe for hostile code; install and use "
+                "Docker, Podman, or Bubblewrap for stronger isolation.",
+                title="Sandbox security warning",
+                border_style="yellow",
+            )
+        )
 
 
 def _print_execution_summary_panel(
@@ -2407,6 +2418,12 @@ def doctor_command(
             "no_color": bool(os.environ.get("NO_COLOR")),
             "ascii_forced": bool(os.environ.get("NULLFORGE_ASCII")),
         },
+        "documentation": {
+            "quick_start": "README.md#quick-start",
+            "security": "SECURITY.md",
+            "submission": "docs/SUBMISSION.md",
+            "windows_testing": "docs/WINDOWS_TESTING.md",
+        },
     }
 
     if json_output:
@@ -2469,6 +2486,11 @@ def doctor_command(
             "Fixtures",
             "[green]OK[/green]" if fixtures else "[red]NONE[/red]",
             Text(f"{len(fixtures)} bundled: {', '.join(fixtures)}"),
+        )
+        table.add_row(
+            "Documentation",
+            "[blue]INFO[/blue]",
+            Text("README.md#quick-start | SECURITY.md | docs/SUBMISSION.md | docs/WINDOWS_TESTING.md"),
         )
         stdout_console.print(table)
 

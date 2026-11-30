@@ -18,6 +18,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -37,6 +38,9 @@ _BLOCKED_MODULES: frozenset[str] = frozenset(
         "pty",
     }
 )
+
+_MAX_CAPTURED_OUTPUT_CHARS = 64 * 1024
+_OUTPUT_TRUNCATION_MARKER = "\n[NullForge: subprocess output truncated]\n"
 
 _OS_SECRET_ATTRS: frozenset[str] = frozenset(
     {
@@ -515,6 +519,12 @@ class _StaticExploitScanner(ast.NodeVisitor):
                     "Blocked dynamic import primitive: 'importlib.import_module'",
                     node.lineno,
                 )
+            if module_name == "_posixsubprocess":
+                self._raise_violation(
+                    "HOST_ESCAPE_ATTEMPT",
+                    "Blocked direct POSIX subprocess primitive: '_posixsubprocess'",
+                    node.lineno,
+                )
 
             self.symbol_origins[bound_name] = (module_name, imported)
 
@@ -849,6 +859,7 @@ _BLOCKED_EVENTS = frozenset({{
     "os.fork",
     "os.forkpty",
     "os.kill",
+    "os.chroot",
     "ctypes.dlopen",
     "ctypes.dlsym",
     "winreg.OpenKey",
@@ -920,6 +931,10 @@ def _resolve_audit_path(path_value, dir_fd=None) -> str | None:
 def _nf_audit(event: str, args: tuple) -> None:
     if event in _BLOCKED_EVENTS:
         _deny(f"Blocked runtime primitive {{event}}")
+    if event == "import" and args and args[0] == "_posixsubprocess":
+        importer = sys._getframe(1).f_globals.get("__name__")
+        if importer == "__main__":
+            _deny("Blocked direct POSIX subprocess module import")
     if event in ("os.listdir", "os.scandir"):
         target = args[0] if args else None
         if target is None:
@@ -947,11 +962,29 @@ def _nf_audit(event: str, args: tuple) -> None:
             _deny(f"Blocked sensitive directory listing ({{event}})")
         if not any(_is_under_dir(real_dir, prefix) for prefix in _ALLOWED_LIST_PREFIXES):
             _deny(f"Blocked directory listing outside Shadow Directory ({{event}})")
-    if event in ("os.remove", "os.rmdir") and args:
-        dir_fd = args[1] if len(args) > 1 else None
-        real_path = _resolve_audit_path(args[0], dir_fd)
-        if real_path is None or not _is_under_dir(real_path, _SHADOW_DIR):
-            _deny(f"Blocked filesystem removal outside Shadow Directory ({{event}})")
+    _write_targets = {{
+        "os.mkdir": ((0, 2),),
+        "os.mkfifo": ((0, None),),
+        "os.mknod": ((0, None),),
+        "os.remove": ((0, 1),),
+        "os.rmdir": ((0, 1),),
+        "os.chmod": ((0, 2),),
+        "os.chown": ((0, 3),),
+        "os.truncate": ((0, None),),
+        "os.utime": ((0, 3),),
+        "os.symlink": ((1, 2),),
+        "os.link": ((0, 2), (1, 3)),
+        "os.rename": ((0, 2), (1, 3)),
+        "os.replace": ((0, 2), (1, 3)),
+    }}
+    if event in _write_targets:
+        for path_index, dir_fd_index in _write_targets[event]:
+            if path_index >= len(args):
+                _deny(f"Blocked unresolved filesystem mutation ({{event}})")
+            dir_fd = args[dir_fd_index] if dir_fd_index is not None and len(args) > dir_fd_index else None
+            real_path = _resolve_audit_path(args[path_index], dir_fd)
+            if real_path is None or not _is_under_dir(real_path, _SHADOW_DIR):
+                _deny(f"Blocked filesystem mutation outside Shadow Directory ({{event}})")
     if event in ("socket.connect", "socket.sendto") and len(args) >= 2:
         addr = args[1]
         if isinstance(addr, tuple) and addr:
@@ -995,6 +1028,15 @@ def _nf_audit(event: str, args: tuple) -> None:
         if is_write and not _is_under_dir(real_p, _SHADOW_DIR):
             _deny("Blocked write outside Shadow Directory")
 
+def _block_runtime_primitive(name):
+    def _blocked(*args, **kwargs):
+        _deny(f"Blocked runtime primitive os.{{name}}")
+    return _blocked
+
+for _fs_primitive in ("mkfifo", "mknod", "chroot"):
+    if hasattr(os, _fs_primitive):
+        setattr(os, _fs_primitive, _block_runtime_primitive(_fs_primitive))
+
 sys.addaudithook(_nf_audit)
 sys.path.insert(0, _SHADOW_DIR)
 sys.argv = [_ATTACK_PATH]
@@ -1020,6 +1062,7 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "text": True,
+            "errors": "replace",
         }
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -1028,8 +1071,8 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
         return kwargs
 
     @staticmethod
-    def _terminate_process_group(proc: subprocess.Popen[str]) -> tuple[str, str]:
-        """Kill process / process group cleanly across POSIX and Windows and drain output."""
+    def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+        """Kill a process group; output readers are drained separately with bounded capture."""
         if os.name == "nt":
             try:
                 subprocess.run(
@@ -1064,19 +1107,13 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
                 except OSError:
                     pass
         try:
-            out, err = proc.communicate(timeout=2.0)
-        except subprocess.TimeoutExpired:
+            proc.wait(timeout=2.0)
+        except (subprocess.TimeoutExpired, OSError):
             try:
                 proc.kill()
-            except OSError:
-                pass
-            try:
-                out, err = proc.communicate(timeout=2.0)
+                proc.wait(timeout=2.0)
             except (subprocess.TimeoutExpired, OSError):
-                out, err = "", ""
-        except OSError:
-            out, err = "", ""
-        return out or "", err or ""
+                pass
 
     @staticmethod
     def _copytree_ignore_unsafe_symlinks(src_root: Path):
@@ -1108,12 +1145,42 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
         *,
         timeout: float,
     ) -> tuple[int, str, str, bool]:
-        """Poll a subprocess up to ``timeout`` seconds while respecting Kill Switch (<50ms)."""
+        """Poll a subprocess and drain its pipes while retaining at most 64 KiB per stream."""
+        captures: dict[str, list[str]] = {"stdout": [], "stderr": []}
+        lengths = {"stdout": 0, "stderr": 0}
+        truncated = {"stdout": False, "stderr": False}
+
+        def _drain(stream: Any, name: str) -> None:
+            if stream is None:
+                return
+            try:
+                while chunk := stream.read(8192):
+                    available = max(0, _MAX_CAPTURED_OUTPUT_CHARS - lengths[name])
+                    if available:
+                        captures[name].append(chunk[:available])
+                    lengths[name] += len(chunk)
+                    if len(chunk) > available:
+                        truncated[name] = True
+            except (OSError, ValueError):
+                return
+
+        readers = [
+            threading.Thread(target=_drain, args=(proc.stdout, "stdout"), daemon=True),
+            threading.Thread(target=_drain, args=(proc.stderr, "stderr"), daemon=True),
+        ]
+        for reader in readers:
+            reader.start()
+
+        def _output(name: str) -> str:
+            text = "".join(captures[name])
+            return text + (_OUTPUT_TRUNCATION_MARKER if truncated[name] else "")
+
         if self.kill_controller is not None:
             self.kill_controller.register_process(proc)
 
         deadline = time.monotonic() + timeout
         try:
+            timed_out = False
             while True:
                 if self.kill_controller is not None and self.kill_controller.is_killed():
                     self._terminate_process_group(proc)
@@ -1123,19 +1190,22 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
                         message=f"Sandbox process group terminated by Kill Switch ({reason}).",
                         severity="CRITICAL",
                     )
-
-                ret = proc.poll()
-                if ret is not None:
-                    out, err = proc.communicate()
-                    return int(ret), out or "", err or "", False
+                if proc.poll() is not None:
+                    break
 
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    out, err = self._terminate_process_group(proc)
-                    return -9, out, err, True
-
+                    timed_out = True
+                    self._terminate_process_group(proc)
+                    break
                 time.sleep(min(0.04, remaining))
+
+            for reader in readers:
+                reader.join(timeout=2.5)
+            return int(proc.returncode if proc.returncode is not None else -9), _output("stdout"), _output("stderr"), timed_out
         finally:
+            for reader in readers:
+                reader.join(timeout=2.5)
             if self.kill_controller is not None:
                 self.kill_controller.unregister_process(proc)
 
