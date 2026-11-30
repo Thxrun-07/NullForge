@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from typer.testing import CliRunner
 
 from nullforge.agent.logger import verify_audit_log
+from nullforge import cli
 from nullforge.cli import app as cli_app
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -28,6 +32,49 @@ def test_nullforge_doctor_table_and_json() -> None:
     res_table = RUNNER.invoke(cli_app, ["doctor"])
     assert res_table.exit_code == 0, res_table.output
     assert "NullForge Environment Doctor" in res_table.output
+
+
+def test_doctor_test_handles_mocked_live_provider_failure_without_leaking_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live endpoint failure is reported cleanly by doctor without exposing credentials."""
+    key = "provider-key-secret-987"
+    settings = SimpleNamespace(
+        api_key=key,
+        api_key_env_var="TEST_PROVIDER_KEY",
+        live_llm_ready=True,
+        provider="openai",
+        model="mock-model",
+        base_url="https://provider.invalid/v1/chat/completions",
+        requires_api_key=True,
+        allow_local_http=False,
+        env_file=None,
+        planner_mode="LIVE LLM",
+    )
+    monkeypatch.setattr(cli, "resolve_runtime_settings", lambda **_: settings)
+    monkeypatch.setattr(
+        cli,
+        "detect_sandbox_runtime",
+        lambda **_: {"runtime": "local", "weak_isolation": True, "label": "WEAK ISOLATION"},
+    )
+
+    class BrokenMockProvider:
+        def __init__(self, config: object) -> None:
+            pass
+
+        def test_connection(self) -> dict[str, object]:
+            raise RuntimeError(f"mock provider refused connection; key={key}")
+
+    monkeypatch.setattr(cli, "OpenAICompatibleLLMClient", BrokenMockProvider)
+    result = RUNNER.invoke(cli_app, ["doctor", "--test", "--json"])
+
+    assert result.exit_code == 1
+    report = json.loads(result.stdout)
+    connection = report["llm"]["connection_test"]
+    assert connection["ok"] is False
+    assert "mock provider refused connection" in connection["message"]
+    assert key not in result.stdout
+    assert "provider-key-secret" not in connection["message"]
 
 
 def test_phase6_screenshots_docs_and_trap_pack_seals() -> None:
