@@ -352,6 +352,17 @@ def _render_run_started(payload: dict[str, Any], *, planner_mode: str | None = N
             border_style="cyan",
         )
     )
+    runtime_info = detect_sandbox_runtime()
+    if runtime_info.get("weak_isolation"):
+        stderr_console.print(
+            Panel(
+                "Local Shadow Directory + audit-hook mode is WEAK ISOLATION, not an OS/container "
+                "security boundary. Do not treat it as safe for hostile code; install and use "
+                "Docker, Podman, or Bubblewrap for stronger isolation.",
+                title="Sandbox security warning",
+                border_style="yellow",
+            )
+        )
 
 
 def _print_execution_summary_panel(

@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+from io import StringIO
 from pathlib import Path
 
 import pytest
 
+from rich.console import Console
+
+from nullforge import cli
 from nullforge.agent.prompts import build_system_prompt
 from nullforge.vault.adapter import VaultSecurityBackend
 from nullforge.vault.airlock import AirlockSanitizer
@@ -215,6 +219,37 @@ def test_runtime_audit_hook_allows_shadow_cleanup_but_blocks_external_fd_access(
     assert removal_res["exit_code"] != 0
     assert "Blocked filesystem mutation outside Shadow Directory" in removal_res["stderr"]
     assert external_file.read_text(encoding="utf-8") == "keep"
+
+
+def test_run_startup_warns_when_sandbox_is_weak(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Interactive startup explicitly warns when only local audit-hook isolation is active."""
+    output = StringIO()
+    monkeypatch.setattr(cli, "stdout_console", Console(file=output, force_terminal=False, width=220))
+    monkeypatch.setattr(cli, "stderr_console", Console(file=output, force_terminal=False, width=220))
+    monkeypatch.setattr(
+        cli,
+        "detect_sandbox_runtime",
+        lambda: {
+            "runtime": "local",
+            "binary": None,
+            "label": "Shadow Dir + AuditHook (WEAK ISOLATION)",
+            "weak_isolation": True,
+        },
+    )
+    cli._render_run_started(
+        {
+            "mode": "target",
+            "fixture_name": "sample.py",
+            "fixture_path": "src/sample.py",
+            "trace_path": "trace.jsonl",
+            "relative_files": ["src/sample.py"],
+        },
+        planner_mode="SCRIPTED PLANNER",
+    )
+    rendered = output.getvalue()
+    assert "WEAK ISOLATION" in rendered
+    assert "not an OS/container security boundary" in rendered
+    assert "Do not treat it as safe for hostile code" in rendered
 
 
 def test_sandbox_runtime_detection_and_hardened_container_flags(
