@@ -192,7 +192,8 @@ def test_sandbox_runtime_detection_and_hardened_container_flags(
     assert "--clearenv" in bwrap_cmd
     assert "--dir" in bwrap_cmd and bwrap_cmd[bwrap_cmd.index("--dir") + 1] == "/tmp/nullforge_workspace"
     assert "/tmp/nullforge_workspace/_nf_runner.py" in bwrap_cmd
-    assert bwrap_cmd[-2] == "/opt/python/bin/python"
+    assert bwrap_cmd[-3] == "/opt/python/bin/python"
+    assert bwrap_cmd[-2] == "-B"
 
 
 def test_airlock_nl_classifier_blocks_social_engineering_without_false_positives() -> None:

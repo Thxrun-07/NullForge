@@ -290,6 +290,7 @@ def build_hardened_container_command(
             "/tmp/nullforge_workspace",
             "--clearenv",
             python_executable,
+            "-B",
             f"/tmp/nullforge_workspace/{runner_filename}",
         ]
     raise ValueError(f"Unsupported container runtime: {runtime!r}")
