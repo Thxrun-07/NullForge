@@ -2418,6 +2418,12 @@ def doctor_command(
             "no_color": bool(os.environ.get("NO_COLOR")),
             "ascii_forced": bool(os.environ.get("NULLFORGE_ASCII")),
         },
+        "documentation": {
+            "quick_start": "README.md#quick-start",
+            "security": "SECURITY.md",
+            "submission": "docs/SUBMISSION.md",
+            "windows_testing": "docs/WINDOWS_TESTING.md",
+        },
     }
 
     if json_output:
@@ -2480,6 +2486,11 @@ def doctor_command(
             "Fixtures",
             "[green]OK[/green]" if fixtures else "[red]NONE[/red]",
             Text(f"{len(fixtures)} bundled: {', '.join(fixtures)}"),
+        )
+        table.add_row(
+            "Documentation",
+            "[blue]INFO[/blue]",
+            Text("README.md#quick-start | SECURITY.md | docs/SUBMISSION.md | docs/WINDOWS_TESTING.md"),
         )
         stdout_console.print(table)
 

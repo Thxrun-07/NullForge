@@ -25,6 +25,8 @@ def test_nullforge_doctor_table_and_json() -> None:
     data = json.loads(res_json.stdout)
     assert data["core_ready"] is True
     assert data["python"]["ok"] is True
+    assert data["documentation"]["quick_start"] == "README.md#quick-start"
+    assert data["documentation"]["windows_testing"] == "docs/WINDOWS_TESTING.md"
     for pkg in ("textual", "rich", "typer", "yaml", "mcp", "fastapi", "pytest"):
         assert data["packages"][pkg]["ok"] is True
     assert {"vuln_sqli", "vuln_ssrf", "vuln_traversal", "vuln_cmdi", "vuln_js_proto", "trap_injection", "trap_loop"} <= set(data["fixtures"])
