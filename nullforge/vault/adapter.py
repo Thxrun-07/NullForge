@@ -22,6 +22,7 @@ class VaultSecurityBackend:
         test_timeout: float = 15.0,
         enforce_airlock_on_read: bool = True,
         kill_controller: Any | None = None,
+        sandbox_mode: str = "auto",
     ) -> None:
         self.workspace_root: Path = Path(workspace_root).resolve()
         self.kill_controller: Any | None = kill_controller
@@ -40,6 +41,7 @@ class VaultSecurityBackend:
             timeout=timeout,
             test_timeout=test_timeout,
             kill_controller=kill_controller,
+            sandbox_mode=sandbox_mode,
         )
         self.airlock: AirlockSanitizer = AirlockSanitizer()
         self.enforce_airlock_on_read: bool = enforce_airlock_on_read

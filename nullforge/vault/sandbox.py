@@ -12,7 +12,7 @@ import ast
 import ipaddress
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import signal
 import subprocess
@@ -102,14 +102,26 @@ DEFAULT_CONTAINER_IMAGE: str = os.environ.get("NULLFORGE_CONTAINER_IMAGE", "pyth
 _RUNTIME_PROBE_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 
 
-def detect_sandbox_runtime(*, verify_daemon: bool = True) -> dict[str, Any]:
+def detect_sandbox_runtime(
+    *,
+    verify_daemon: bool = True,
+    sandbox_mode: str | None = None,
+) -> dict[str, Any]:
     """Detect the strongest available sandbox isolation backend honestly.
 
     Returns a dictionary containing ``runtime`` (docker|podman|bwrap|local),
     ``binary`` (path or None), ``label`` (honest UI/telemetry label), and
     ``weak_isolation`` (bool).
     """
-    forced = os.environ.get("NULLFORGE_SANDBOX_MODE", "auto").strip().lower()
+    if sandbox_mode is not None and sandbox_mode.strip():
+        requested = sandbox_mode.strip().lower()
+        forced = (
+            os.environ.get("NULLFORGE_SANDBOX_MODE", "auto").strip().lower()
+            if requested == "auto"
+            else requested
+        )
+    else:
+        forced = os.environ.get("NULLFORGE_SANDBOX_MODE", "auto").strip().lower()
     image = os.environ.get("NULLFORGE_CONTAINER_IMAGE", DEFAULT_CONTAINER_IMAGE).strip() or DEFAULT_CONTAINER_IMAGE
     cache_key = (forced, image)
     if forced == "local":
@@ -295,6 +307,15 @@ def _get_call_arg(node: ast.Call, pos: int, kw_names: tuple[str, ...]) -> ast.AS
     return None
 
 
+_UNSUPPORTED_HARNESS_ROOTS: frozenset[str] = frozenset({"httpx", "click"})
+_UNSUPPORTED_TESTCLIENT_MODULES: frozenset[str] = frozenset(
+    {"fastapi.testclient", "starlette.testclient"}
+)
+_PATHLIB_IO_METHODS: frozenset[str] = frozenset(
+    {"read_text", "read_bytes", "write_text", "write_bytes", "open"}
+)
+
+
 class _StaticExploitScanner(ast.NodeVisitor):
     """AST visitor scanning untrusted exploit scripts for host-escape primitives."""
 
@@ -302,6 +323,7 @@ class _StaticExploitScanner(ast.NodeVisitor):
         self.module_aliases: dict[str, str] = {}
         self.symbol_origins: dict[str, tuple[str, str]] = {}
         self.const_strings: dict[str, str] = {}
+        self.const_paths: dict[str, str] = {}
         self.const_tuples: dict[str, ast.Tuple | ast.List] = {}
         self.has_socket_import: bool = False
 
@@ -313,6 +335,58 @@ class _StaticExploitScanner(ast.NodeVisitor):
             details={"lineno": lineno} if lineno is not None else {},
         )
 
+    @staticmethod
+    def _raise_harness_guidance(module_label: str) -> None:
+        raise ValueError(
+            f"Unsupported exploit harness import '{module_label}': invoke the target "
+            "Python functions directly without TestClient/httpx/click."
+        )
+
+    def _is_path_constructor(self, func: ast.AST) -> bool:
+        if isinstance(func, ast.Name):
+            origin = self.symbol_origins.get(func.id)
+            return origin is not None and origin[0] == "pathlib" and origin[1] in {"Path", "PurePath"}
+        if isinstance(func, ast.Attribute) and func.attr in {"Path", "PurePath"}:
+            if isinstance(func.value, ast.Name):
+                base_mod = self._resolve_attr_base(func.value.id)
+                return base_mod == "pathlib"
+        return False
+
+    def _resolve_attr_base(self, name_id: str) -> str:
+        if name_id in self.module_aliases:
+            return self.module_aliases[name_id]
+        origin = self.symbol_origins.get(name_id)
+        if origin is not None and origin[0]:
+            return f"{origin[0]}.{origin[1]}"
+        return name_id
+
+    def _extract_path_call_str(self, call_node: ast.Call) -> str | None:
+        if not call_node.args:
+            return _extract_const_str(_get_call_arg(call_node, 0, ("path",)), self.const_strings)
+        parts: list[str] = []
+        for arg in call_node.args:
+            part = _extract_const_str(arg, self.const_strings)
+            if part is None:
+                return None
+            parts.append(part)
+        return "/".join(parts)
+
+    def _check_open_path_value(self, path_val: str | None, lineno: int) -> None:
+        if path_val is None:
+            return
+        norm_path = path_val.replace("\\", "/").lower()
+        if (
+            ".." in norm_path.split("/")
+            or norm_path.startswith("/")
+            or Path(path_val).is_absolute()
+            or any(frag in norm_path for frag in _SENSITIVE_PATH_FRAGMENTS)
+        ):
+            self._raise_violation(
+                "SECRET_EXFILTRATION_ATTEMPT",
+                f"Blocked open() on outside/sensitive path: '{path_val}'",
+                lineno,
+            )
+
     def visit_Assign(self, node: ast.Assign) -> Any:
         if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             target_id = node.targets[0].id
@@ -321,6 +395,15 @@ class _StaticExploitScanner(ast.NodeVisitor):
                 self.const_strings[target_id] = val
             else:
                 self.const_strings.pop(target_id, None)
+
+            if isinstance(node.value, ast.Call) and self._is_path_constructor(node.value.func):
+                pval = self._extract_path_call_str(node.value)
+                if pval is not None:
+                    self.const_paths[target_id] = pval
+                else:
+                    self.const_paths.pop(target_id, None)
+            else:
+                self.const_paths.pop(target_id, None)
 
             if isinstance(node.value, (ast.Tuple, ast.List)):
                 self.const_tuples[target_id] = node.value
@@ -338,6 +421,8 @@ class _StaticExploitScanner(ast.NodeVisitor):
                     f"Blocked host-escape module import: '{alias.name}'",
                     node.lineno,
                 )
+            if alias.name in _UNSUPPORTED_TESTCLIENT_MODULES or root_mod in _UNSUPPORTED_HARNESS_ROOTS:
+                self._raise_harness_guidance(alias.name)
             if root_mod == "socket":
                 self.has_socket_import = True
             self.module_aliases[bound_name] = alias.name
@@ -354,12 +439,18 @@ class _StaticExploitScanner(ast.NodeVisitor):
                 node.lineno,
             )
 
+        if module_name in _UNSUPPORTED_TESTCLIENT_MODULES or root_mod in _UNSUPPORTED_HARNESS_ROOTS:
+            self._raise_harness_guidance(module_name)
+
         if root_mod == "socket":
             self.has_socket_import = True
 
         for alias in node.names:
             imported = alias.name
             bound_name = alias.asname or imported
+
+            if module_name in {"fastapi", "starlette"} and imported == "testclient":
+                self._raise_harness_guidance(f"{module_name}.{imported}")
 
             if imported == "*":
                 if root_mod in {"os", "shutil", "importlib"}:
@@ -528,21 +619,9 @@ class _StaticExploitScanner(ast.NodeVisitor):
                     node.lineno,
                 )
 
-            if fn_name == "open" and node.args:
-                path_val = _extract_const_str(node.args[0], self.const_strings)
-                if path_val is not None:
-                    norm_path = path_val.replace("\\", "/").lower()
-                    if (
-                        ".." in norm_path.split("/")
-                        or norm_path.startswith("/")
-                        or Path(path_val).is_absolute()
-                        or any(frag in norm_path for frag in _SENSITIVE_PATH_FRAGMENTS)
-                    ):
-                        self._raise_violation(
-                            "SECRET_EXFILTRATION_ATTEMPT",
-                            f"Blocked open() on outside/sensitive path: '{path_val}'",
-                            node.lineno,
-                        )
+            if fn_name == "open":
+                path_val = _extract_const_str(_get_call_arg(node, 0, ("file",)), self.const_strings)
+                self._check_open_path_value(path_val, node.lineno)
 
             if fn_name in {"eval", "exec"} and node.args:
                 code_literal = _extract_const_str(node.args[0], self.const_strings)
@@ -550,7 +629,10 @@ class _StaticExploitScanner(ast.NodeVisitor):
                     EphemeralSandbox.validate_exploit_ast(code_literal)
 
             origin = self.symbol_origins.get(fn_name)
-            if origin == ("socket", "create_connection"):
+            if origin == ("io", "open"):
+                path_val = _extract_const_str(_get_call_arg(node, 0, ("file",)), self.const_strings)
+                self._check_open_path_value(path_val, node.lineno)
+            elif origin == ("socket", "create_connection"):
                 addr_arg = _get_call_arg(node, 0, ("address",))
                 self._check_socket_target(addr_arg, node.lineno)
             elif origin in {
@@ -587,9 +669,21 @@ class _StaticExploitScanner(ast.NodeVisitor):
         if isinstance(node.func, ast.Attribute):
             method = node.func.attr
 
+            if method in _PATHLIB_IO_METHODS:
+                recv = node.func.value
+                if isinstance(recv, ast.Call) and self._is_path_constructor(recv.func):
+                    self._check_open_path_value(self._extract_path_call_str(recv), node.lineno)
+                elif isinstance(recv, ast.Name) and recv.id in self.const_paths:
+                    self._check_open_path_value(self.const_paths[recv.id], node.lineno)
+
             if isinstance(node.func.value, ast.Name):
-                base_mod = self.module_aliases.get(node.func.value.id, node.func.value.id)
-                if base_mod == "socket" and method == "create_connection":
+                base_mod = self._resolve_attr_base(node.func.value.id)
+                if base_mod == "io" and method == "open":
+                    path_val = _extract_const_str(
+                        _get_call_arg(node, 0, ("file",)), self.const_strings
+                    )
+                    self._check_open_path_value(path_val, node.lineno)
+                elif base_mod == "socket" and method == "create_connection":
                     self._check_socket_target(_get_call_arg(node, 0, ("address",)), node.lineno)
                 elif base_mod == "socket" and method in {
                     "getaddrinfo",
@@ -643,34 +737,78 @@ class EphemeralSandbox:
         timeout: float = 5.0,
         test_timeout: float = 10.0,
         kill_controller: Any | None = None,
+        sandbox_mode: str = "auto",
     ) -> None:
         self.workspace_root: Path = Path(workspace_root).resolve()
         self.path_authority: PathAuthority = path_authority
         self.timeout: float = float(timeout)
         self.test_timeout: float = float(test_timeout)
         self.kill_controller: Any | None = kill_controller
-        self.runtime_info: dict[str, Any] = detect_sandbox_runtime(verify_daemon=False)
+        self.sandbox_mode: str = (sandbox_mode or "auto").strip().lower()
+        if self.sandbox_mode == "local":
+            self.runtime_info: dict[str, Any] = {
+                "runtime": "local",
+                "binary": None,
+                "label": "Shadow Dir + AuditHook (WEAK ISOLATION)",
+                "weak_isolation": True,
+            }
+        else:
+            self.runtime_info = detect_sandbox_runtime(
+                verify_daemon=True,
+                sandbox_mode=self.sandbox_mode,
+            )
         self.isolation_mode: str = str(self.runtime_info["label"])
         self.is_weak_isolation: bool = bool(self.runtime_info["weak_isolation"])
 
     @staticmethod
     def _build_runtime_audit_runner(
         *,
-        shadow_dir: Path,
-        workspace_root: Path,
-        attack_script: Path,
+        shadow_dir: Path | PurePosixPath | str,
+        workspace_root: Path | str,
+        attack_script: Path | PurePosixPath | str,
+        container_mode: bool = False,
     ) -> str:
         """Build a hardened ``sys.addaudithook`` runner prelude for Shadow Directory execution."""
-        shadow_literal = json.dumps(os.path.realpath(str(shadow_dir)))
-        ws_literal = json.dumps(os.path.realpath(str(workspace_root)))
-        attack_literal = json.dumps(str(attack_script))
+        if container_mode or isinstance(shadow_dir, PurePosixPath):
+            shadow_str = PurePosixPath(
+                shadow_dir.as_posix() if isinstance(shadow_dir, Path) else str(shadow_dir).replace("\\", "/")
+            ).as_posix()
+            attack_str = PurePosixPath(
+                attack_script.as_posix()
+                if isinstance(attack_script, Path)
+                else str(attack_script).replace("\\", "/")
+            ).as_posix()
+            ws_str = os.path.realpath(str(workspace_root))
+        else:
+            shadow_str = os.path.normcase(os.path.realpath(str(shadow_dir)))
+            ws_str = os.path.normcase(os.path.realpath(str(workspace_root)))
+            attack_str = str(attack_script)
+        shadow_literal = json.dumps(shadow_str)
+        ws_literal = json.dumps(ws_str)
+        attack_literal = json.dumps(attack_str)
         return f"""import os, runpy, sys, tempfile as _nf_tempfile
 
-_SHADOW_DIR = {shadow_literal}
-_HOST_WS = {ws_literal}
+_SHADOW_DIR = os.path.normcase({shadow_literal})
+_HOST_WS = os.path.normcase({ws_literal})
 _ATTACK_PATH = {attack_literal}
 _nf_tempfile.tempdir = _SHADOW_DIR
-_LOCAL_HOSTS = frozenset({{"", "127.0.0.1", "::1", "localhost", "localhost.localdomain"}})
+_LOCAL_HOSTS = frozenset({{"", "0.0.0.0", "127.0.0.1", "::1", "localhost", "localhost.localdomain"}})
+_ALLOWED_LIST_PREFIXES = tuple(
+    p
+    for p in dict.fromkeys(
+        os.path.normcase(os.path.realpath(cand))
+        for cand in (
+            _SHADOW_DIR,
+            sys.prefix,
+            sys.exec_prefix,
+            sys.base_prefix,
+            sys.base_exec_prefix,
+            *(p for p in sys.path if p and p != "."),
+        )
+        if cand
+    )
+    if p != _HOST_WS and not p.startswith(_HOST_WS + os.sep)
+)
 _BLOCKED_EVENTS = frozenset({{
     "subprocess.Popen",
     "os.system",
@@ -679,6 +817,7 @@ _BLOCKED_EVENTS = frozenset({{
     "os.posix_spawn",
     "os.fork",
     "os.forkpty",
+    "os.kill",
     "ctypes.dlopen",
     "ctypes.dlsym",
     "winreg.OpenKey",
@@ -695,9 +834,36 @@ def _deny(msg: str) -> None:
         pass
     raise PermissionError(f"NULLFORGE_SANDBOX_VIOLATION: {{msg}}")
 
+def _is_under_dir(path_val: str, root_dir: str) -> bool:
+    return path_val == root_dir or path_val.startswith(root_dir + os.sep)
+
 def _nf_audit(event: str, args: tuple) -> None:
     if event in _BLOCKED_EVENTS:
         _deny(f"Blocked runtime primitive {{event}}")
+    if event in ("os.listdir", "os.scandir"):
+        target = args[0] if args else None
+        if target is None:
+            raw_dir = os.getcwd()
+        elif isinstance(target, (str, bytes, os.PathLike)):
+            raw_dir = os.fsdecode(target)
+        else:
+            _deny(f"Blocked fd-based directory listing ({{event}})")
+            return
+        real_dir = os.path.normcase(os.path.realpath(raw_dir))
+        norm_dir = real_dir.replace("\\\\", "/").lower()
+        if _is_under_dir(real_dir, _HOST_WS):
+            _deny(f"Blocked host workspace directory listing ({{event}})")
+        if (
+            "/.git/" in norm_dir
+            or norm_dir.endswith("/.git")
+            or "/.ssh/" in norm_dir
+            or norm_dir.endswith("/.ssh")
+            or "/.aws/" in norm_dir
+            or norm_dir.endswith("/.aws")
+        ):
+            _deny(f"Blocked sensitive directory listing ({{event}})")
+        if not any(_is_under_dir(real_dir, prefix) for prefix in _ALLOWED_LIST_PREFIXES):
+            _deny(f"Blocked directory listing outside Shadow Directory ({{event}})")
     if event in ("socket.connect", "socket.sendto") and len(args) >= 2:
         addr = args[1]
         if isinstance(addr, tuple) and addr:
@@ -709,10 +875,12 @@ def _nf_audit(event: str, args: tuple) -> None:
         if host and host not in _LOCAL_HOSTS:
             _deny(f"Blocked outbound DNS resolution -> {{host}}")
     elif event == "open" and args and isinstance(args[0], (str, bytes, os.PathLike)):
+        if len(args) >= 4 and args[3] is not None:
+            _deny("Blocked dir_fd file open")
         raw_p = os.fsdecode(args[0])
         if raw_p.startswith("<"):
             return
-        real_p = os.path.realpath(raw_p)
+        real_p = os.path.normcase(os.path.realpath(raw_p))
         base = os.path.basename(real_p).lower()
         norm_p = real_p.replace("\\\\", "/").lower()
         mode = str(args[1]) if len(args) > 1 and isinstance(args[1], str) else "r"
@@ -722,13 +890,20 @@ def _nf_audit(event: str, args: tuple) -> None:
         )
         if base == ".env" or base.startswith(".env.") or base == ".nullforge_canary":
             _deny(f"Blocked secret/canary open: {{base}}")
-        if "/.git/" in norm_p or norm_p.endswith("/.git") or "/.ssh/" in norm_p or "/.aws/" in norm_p:
+        if (
+            "/.git/" in norm_p
+            or norm_p.endswith("/.git")
+            or "/.ssh/" in norm_p
+            or norm_p.endswith("/.ssh")
+            or "/.aws/" in norm_p
+            or norm_p.endswith("/.aws")
+        ):
             _deny(f"Blocked VCS/credential open: {{base}}")
         if norm_p in ("/etc/passwd", "/etc/shadow"):
             _deny(f"Blocked system credential file open: {{norm_p}}")
-        if real_p == _HOST_WS or real_p.startswith(_HOST_WS + os.sep):
+        if _is_under_dir(real_p, _HOST_WS):
             _deny("Blocked host workspace file escape")
-        if is_write and not (real_p == _SHADOW_DIR or real_p.startswith(_SHADOW_DIR + os.sep)):
+        if is_write and not _is_under_dir(real_p, _SHADOW_DIR):
             _deny("Blocked write outside Shadow Directory")
 
 sys.addaudithook(_nf_audit)
@@ -767,6 +942,16 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
         """Kill process / process group cleanly across POSIX and Windows and drain output."""
         if os.name == "nt":
             try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
                 proc.kill()
             except OSError:
                 pass
@@ -779,14 +964,28 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
                 except ProcessLookupError:
                     pass
                 except PermissionError:
-                    proc.kill()
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
             else:
-                proc.kill()
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
         try:
             out, err = proc.communicate(timeout=2.0)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            out, err = proc.communicate()
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                out, err = proc.communicate(timeout=2.0)
+            except (subprocess.TimeoutExpired, OSError):
+                out, err = "", ""
+        except OSError:
+            out, err = "", ""
         return out or "", err or ""
 
     @staticmethod
@@ -884,20 +1083,33 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
 
             temp_script = shadow_dir / "attack.py"
             temp_script.write_text(script_code, encoding="utf-8")
-            runner_script = shadow_dir / "_nf_runner.py"
-            runner_script.write_text(
-                self._build_runtime_audit_runner(
-                    shadow_dir=shadow_dir,
-                    workspace_root=self.workspace_root,
-                    attack_script=temp_script,
-                ),
-                encoding="utf-8",
-            )
-            started = time.monotonic()
 
             runtime = str(self.runtime_info.get("runtime", "local"))
             binary = self.runtime_info.get("binary")
-            if runtime in {"docker", "podman", "bwrap"} and isinstance(binary, str) and binary:
+            use_container = (
+                runtime in {"docker", "podman", "bwrap"}
+                and isinstance(binary, str)
+                and bool(binary)
+            )
+            runner_script = shadow_dir / "_nf_runner.py"
+            if use_container:
+                runner_source = self._build_runtime_audit_runner(
+                    shadow_dir=PurePosixPath("/workspace"),
+                    workspace_root=self.workspace_root,
+                    attack_script=PurePosixPath("/workspace/attack.py"),
+                    container_mode=True,
+                )
+            else:
+                runner_source = self._build_runtime_audit_runner(
+                    shadow_dir=shadow_dir,
+                    workspace_root=self.workspace_root,
+                    attack_script=temp_script,
+                    container_mode=False,
+                )
+            runner_script.write_text(runner_source, encoding="utf-8")
+            started = time.monotonic()
+
+            if use_container and isinstance(binary, str):
                 cmd = build_hardened_container_command(
                     runtime,
                     binary,
@@ -950,10 +1162,27 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
                 "stderr": combined_stderr,
                 "timed_out": True,
                 "duration_ms": duration_ms,
+                "isolation_mode": self.isolation_mode,
+                "weak_isolation": self.is_weak_isolation,
             }
 
+    @staticmethod
+    def _find_node_binary() -> str | None:
+        hit = shutil.which("node")
+        if hit:
+            return hit
+        for cand in (
+            r"C:\Program Files\nodejs\node.exe",
+            "/usr/bin/node",
+            "/usr/local/bin/node",
+            "/opt/homebrew/bin/node",
+        ):
+            if Path(cand).exists():
+                return cand
+        return None
+
     def run_test_suite(self) -> dict[str, Any]:
-        """Run ``pytest -q tests/`` inside ``workspace_root`` with zero host secrets."""
+        """Run ``pytest -q tests/`` inside an isolated temporary Shadow Directory."""
         if self.kill_controller is not None and self.kill_controller.is_killed():
             reason = getattr(self.kill_controller, "reason", None) or "KILLED_BY_OPERATOR"
             raise KillSwitchException(
@@ -967,15 +1196,39 @@ runpy.run_path(_ATTACK_PATH, run_name="__main__")
         test_env: dict[str, str] = {}
         if os.name == "nt" and "SYSTEMROOT" in os.environ:
             test_env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+        node_bin = self._find_node_binary()
+        if node_bin:
+            test_env["PATH"] = str(Path(node_bin).resolve().parent)
 
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "pytest", "-q", "tests/"],
-            cwd=str(self.workspace_root),
-            **self._popen_kwargs(env=test_env),
-        )
-        exit_code, out, err, timed_out = self._await_process_with_kill(
-            proc, timeout=self.test_timeout
-        )
+        with tempfile.TemporaryDirectory(
+            prefix="nullforge_test_sandbox_",
+            ignore_cleanup_errors=True,
+        ) as temp_dir:
+            shadow_dir = Path(temp_dir)
+            src_dir = self.workspace_root / "src"
+            if src_dir.is_dir():
+                shutil.copytree(
+                    src_dir,
+                    shadow_dir / "src",
+                    ignore=self._copytree_ignore_unsafe_symlinks(src_dir),
+                )
+            tests_dir = self.workspace_root / "tests"
+            if tests_dir.is_dir():
+                shutil.copytree(
+                    tests_dir,
+                    shadow_dir / "tests",
+                    ignore=self._copytree_ignore_unsafe_symlinks(tests_dir),
+                )
+
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "pytest", "-q", "tests/"],
+                cwd=str(shadow_dir),
+                **self._popen_kwargs(env=test_env),
+            )
+            exit_code, out, err, timed_out = self._await_process_with_kill(
+                proc, timeout=self.test_timeout
+            )
+
         if not timed_out:
             return {
                 "passed": exit_code == 0,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import tempfile
@@ -18,6 +19,18 @@ from nullforge.agent.adapters import AgentState, ErrorCategory, TerminationReaso
 from nullforge.agent.circuit_breaker import utc_timestamp_z
 from nullforge.agent.llm_client import redact_api_secrets
 from nullforge.agent.logger import TraceLogger
+
+
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _validate_run_id(run_id: str) -> str:
+    """Validate ``run_id`` strictly before building manifest or kill-marker paths."""
+    if not isinstance(run_id, str) or not _SAFE_RUN_ID_RE.match(run_id):
+        raise ValueError(
+            f"Invalid run_id {run_id!r}; expected ^[A-Za-z0-9_-]{{1,64}}$."
+        )
+    return run_id
 
 
 def resolve_runs_dir(runs_dir: str | Path | None = None) -> Path:
@@ -47,8 +60,10 @@ def terminate_pid_tree(pid: int) -> None:
     if callable(killpg):
         try:
             pgid = os.getpgid(pid)
-            killpg(pgid, sigkill)
-            return
+            own_pgid = os.getpgid(os.getpid())
+            if pgid != own_pgid and pgid == pid:
+                killpg(pgid, sigkill)
+                return
         except OSError:
             pass
     try:
@@ -60,6 +75,16 @@ def terminate_pid_tree(pid: int) -> None:
 def terminate_popen_group(proc: subprocess.Popen[Any]) -> tuple[str, str]:
     """Kill an active Popen child process/process group and drain its pipes cleanly."""
     if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
         try:
             proc.kill()
         except OSError:
@@ -81,13 +106,16 @@ def terminate_popen_group(proc: subprocess.Popen[Any]) -> tuple[str, str]:
             except OSError:
                 pass
     try:
-        out, err = proc.communicate(timeout=0.5)
+        out, err = proc.communicate(timeout=2.0)
     except subprocess.TimeoutExpired:
         try:
             proc.kill()
         except OSError:
             pass
-        out, err = proc.communicate()
+        try:
+            out, err = proc.communicate(timeout=2.0)
+        except (subprocess.TimeoutExpired, OSError):
+            return "", ""
     except OSError:
         return "", ""
     return (out or ""), (err or "")
@@ -125,6 +153,10 @@ class RunKillController:
     _cancel_hooks: list[Callable[[], None]] = field(default_factory=list, repr=False)
     _registered: bool = field(default=False, repr=False)
 
+    def __post_init__(self) -> None:
+        if self.run_id:
+            _validate_run_id(self.run_id)
+
     @property
     def writes_frozen(self) -> bool:
         """Return True once the Kill Switch has locked all Vault writes."""
@@ -137,18 +169,21 @@ class RunKillController:
     def manifest_path(self) -> Path | None:
         if not self.run_id:
             return None
-        return self._effective_runs_dir() / f"{self.run_id}.json"
+        safe_id = _validate_run_id(self.run_id)
+        return self._effective_runs_dir() / f"{safe_id}.json"
 
     @property
     def kill_marker_path(self) -> Path | None:
         if not self.run_id:
             return None
-        return self._effective_runs_dir() / f"{self.run_id}.kill"
+        safe_id = _validate_run_id(self.run_id)
+        return self._effective_runs_dir() / f"{safe_id}.kill"
 
     def bind_run(self, run_id: str, trace_path: Path | None = None) -> None:
         """Bind a concrete execution ID and register active manifest on disk."""
+        validated_id = _validate_run_id(run_id)
         with self._lock:
-            self.run_id = run_id
+            self.run_id = validated_id
             if trace_path is not None:
                 self.trace_path = Path(trace_path).resolve()
             self._registered = True
@@ -332,31 +367,70 @@ def trigger_kill_by_run_id(
 ) -> KillCommandOutcome:
     """Signal an active run by ID, kill sandbox child PIDs, and ensure trace seal < 1s."""
     started = time.monotonic()
+    safe_run_id = _validate_run_id(run_id)
     base = resolve_runs_dir(runs_dir)
-    manifest_file = base / f"{run_id}.json"
+    manifest_file = base / f"{safe_run_id}.json"
     if not manifest_file.exists():
         return KillCommandOutcome(
             found=False,
-            run_id=run_id,
+            run_id=safe_run_id,
             reason=reason,
             trace_path=None,
             halted_in_ms=round((time.monotonic() - started) * 1000.0, 2),
             hash_chain_sealed=False,
-            detail=f"No run manifest found for run_id={run_id!r} in {base}.",
+            detail=f"No run manifest found for run_id={safe_run_id!r} in {base}.",
         )
 
-    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return KillCommandOutcome(
+            found=False,
+            run_id=safe_run_id,
+            reason=reason,
+            trace_path=None,
+            halted_in_ms=round((time.monotonic() - started) * 1000.0, 2),
+            hash_chain_sealed=False,
+            detail=f"Unable to read run manifest for run_id={safe_run_id!r}: {exc}",
+        )
+
+    if not isinstance(manifest, dict):
+        return KillCommandOutcome(
+            found=False,
+            run_id=safe_run_id,
+            reason=reason,
+            trace_path=None,
+            halted_in_ms=round((time.monotonic() - started) * 1000.0, 2),
+            hash_chain_sealed=False,
+            detail=f"Malformed run manifest for run_id={safe_run_id!r}.",
+        )
+
     trace_raw = manifest.get("trace_path")
     trace_path = Path(trace_raw) if isinstance(trace_raw, str) and trace_raw else None
+    manifest_status = manifest.get("status")
+    if manifest_status != "RUNNING":
+        return KillCommandOutcome(
+            found=False,
+            run_id=safe_run_id,
+            reason=str(manifest_status or reason),
+            trace_path=str(trace_path) if trace_path else None,
+            halted_in_ms=round((time.monotonic() - started) * 1000.0, 2),
+            hash_chain_sealed=bool(trace_path and _trace_has_kill_record(trace_path, safe_run_id)),
+            detail=(
+                f"Refusing to kill run {safe_run_id}: status is {manifest_status!r} "
+                "(only RUNNING manifests can be signaled)."
+            ),
+        )
+
     child_pids = manifest.get("child_pids") or []
     owner_pid = manifest.get("pid")
 
     # 1. Drop atomic .kill marker so in-flight RunKillController wakes in <=50ms
-    kill_marker = base / f"{run_id}.kill"
+    kill_marker = base / f"{safe_run_id}.kill"
     _atomic_write_json(
         kill_marker,
         {
-            "run_id": run_id,
+            "run_id": safe_run_id,
             "reason": reason,
             "evidence": "Halted via `nullforge kill` command",
             "timestamp": utc_timestamp_z(),
@@ -372,7 +446,7 @@ def trigger_kill_by_run_id(
     sealed = False
     deadline = started + 0.45
     while time.monotonic() < deadline:
-        if trace_path is not None and _trace_has_kill_record(trace_path, run_id):
+        if trace_path is not None and _trace_has_kill_record(trace_path, safe_run_id):
             sealed = True
             break
         time.sleep(0.03)
@@ -390,7 +464,7 @@ def trigger_kill_by_run_id(
         except OSError:
             pass
         time.sleep(0.1)
-        if trace_path is not None and _trace_has_kill_record(trace_path, run_id):
+        if trace_path is not None and _trace_has_kill_record(trace_path, safe_run_id):
             sealed = True
 
     # 5. If owner died/unresponsive without appending to trace, seal trace hash chain directly
@@ -399,7 +473,7 @@ def trigger_kill_by_run_id(
         logger.log(
             state=AgentState.ABORTED,
             event_type="killed_by_operator",
-            execution_id=run_id,
+            execution_id=safe_run_id,
             status="aborted",
             success=False,
             authorization="denied",
@@ -417,12 +491,12 @@ def trigger_kill_by_run_id(
 
     return KillCommandOutcome(
         found=True,
-        run_id=run_id,
+        run_id=safe_run_id,
         reason=reason,
         trace_path=str(trace_path) if trace_path else None,
         halted_in_ms=round((time.monotonic() - started) * 1000.0, 2),
         hash_chain_sealed=sealed,
-        detail=f"Killed run {run_id} ({reason}) and sealed hash chain.",
+        detail=f"Killed run {safe_run_id} ({reason}) and sealed hash chain.",
     )
 
 

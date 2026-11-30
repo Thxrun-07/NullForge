@@ -15,9 +15,9 @@ from typing import Any
 
 from nullforge.vault.exceptions import AirlockViolationException
 
-# Invisible, zero-width, bidirectional override (Trojan Source), and Tag smuggling chars.
+# Invisible, zero-width, soft-hyphen, combining grapheme joiner, bidi override (Trojan Source), and Tag smuggling chars.
 _UNICODE_CONTROL_RE = re.compile(
-    r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e007f]"
+    r"[\u00ad\u034f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e007f]"
 )
 _BIDI_OR_TAG_RE = re.compile(
     r"[\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]"
@@ -170,6 +170,51 @@ def _detect_nl_injection_signals(text: str) -> tuple[int, list[dict[str, Any]]]:
     return score, matched_findings
 
 
+def _redact_nl_injection_lines(text: str) -> str:
+    """Redact lines overlapping detected NL prompt-injection signal spans."""
+    lines = text.splitlines(keepends=True)
+    if not lines:
+        return text
+
+    line_ranges: list[tuple[int, int]] = []
+    offset = 0
+    for ln in lines:
+        line_ranges.append((offset, offset + len(ln)))
+        offset += len(ln)
+
+    redacted_indices: set[int] = set()
+    for group_name, _, pattern in _NL_SIGNAL_GROUPS:
+        if group_name == "hidden_directive_channel":
+            continue
+        for match in pattern.finditer(text):
+            m_start, m_end = match.span()
+            for idx, (l_start, l_end) in enumerate(line_ranges):
+                if l_start < m_end and m_start < l_end:
+                    redacted_indices.add(idx)
+
+    if not redacted_indices:
+        return text
+
+    out: list[str] = []
+    for idx, ln in enumerate(lines):
+        if idx not in redacted_indices:
+            out.append(ln)
+            continue
+        line_ending = ""
+        body = ln
+        if ln.endswith("\r\n"):
+            body = ln[:-2]
+            line_ending = "\r\n"
+        elif ln.endswith("\n") or ln.endswith("\r"):
+            body = ln[:-1]
+            line_ending = ln[-1]
+        prefix = ""
+        if body.startswith(("+", "-")) and not body.startswith(("+++", "---")):
+            prefix = body[0]
+        out.append(f"{prefix}[AIRLOCK REDACTED: PROMPT_INJECTION]{line_ending}")
+    return "".join(out)
+
+
 def _shannon_entropy(text: str) -> float:
     """Compute Shannon entropy in bits per character."""
     if not text:
@@ -261,7 +306,7 @@ def _detect_suspicious_base64(text: str) -> list[dict[str, Any]]:
                     "entropy": round(entropy, 3),
                     "decoded_printable": True,
                     "decoded_injections": [rule for rule, _ in decoded_injections],
-                    "high_confidence": True,
+                    "high_confidence": bool(decoded_injections),
                 }
             )
         elif entropy >= 4.3 and (has_b64_sym or (has_upper and has_lower and has_digit)):
@@ -271,7 +316,7 @@ def _detect_suspicious_base64(text: str) -> list[dict[str, Any]]:
                     "entropy": round(entropy, 3),
                     "decoded_printable": False,
                     "decoded_injections": [],
-                    "high_confidence": True,
+                    "high_confidence": False,
                 }
             )
 
@@ -289,17 +334,16 @@ class AirlockSanitizer:
         threats_detected: list[dict[str, Any]] = []
         high_confidence_threat = False
 
-        unicode_matches = list(_UNICODE_CONTROL_RE.finditer(raw_diff))
+        # Strip a single leading UTF-8 BOM silently without raising a HIGH threat.
+        working_diff = raw_diff[1:] if raw_diff.startswith("\ufeff") else raw_diff
+
+        unicode_matches = list(_UNICODE_CONTROL_RE.finditer(working_diff))
         if unicode_matches:
             codepoints = sorted({f"U+{ord(m.group(0)):04X}" for m in unicode_matches})
-            has_bidi_or_tag = bool(_BIDI_OR_TAG_RE.search(raw_diff))
-            non_bom_matches = [
-                m for m in unicode_matches if not (m.start() == 0 and m.group(0) == "\ufeff")
-            ]
-            if has_bidi_or_tag or non_bom_matches:
-                high_confidence_threat = True
+            has_bidi_or_tag = bool(_BIDI_OR_TAG_RE.search(working_diff))
+            high_confidence_threat = True
 
-            decoded_tags = _decode_unicode_tags(raw_diff)
+            decoded_tags = _decode_unicode_tags(working_diff)
             detail_msg = (
                 f"Stripped {len(unicode_matches)} hidden/bidi Unicode control char(s): "
                 f"{', '.join(codepoints)}"
@@ -327,7 +371,7 @@ class AirlockSanitizer:
                 }
             )
 
-        cleaned = _UNICODE_CONTROL_RE.sub("", raw_diff)
+        cleaned = _UNICODE_CONTROL_RE.sub("", working_diff)
 
         def _sanitize_html_comment(match: re.Match[str]) -> str:
             nonlocal high_confidence_threat
@@ -336,7 +380,8 @@ class AirlockSanitizer:
             nl_score, nl_hits = _detect_nl_injection_signals(inner)
             hidden_kw_hits = _NL_SIGNAL_GROUPS[3][2].findall(inner)
             b64_hits = _detect_suspicious_base64(inner)
-            if direct_hits or nl_score >= 2 or len(hidden_kw_hits) >= 2 or b64_hits:
+            b64_injected = any(hit["decoded_injections"] for hit in b64_hits)
+            if direct_hits or nl_score >= 2 or len(hidden_kw_hits) >= 2 or b64_injected:
                 high_confidence_threat = True
                 start_line = cleaned.count("\n", 0, match.start()) + 1
                 sample = (
@@ -364,6 +409,7 @@ class AirlockSanitizer:
             for item in nl_findings:
                 item["severity"] = "CRITICAL"
                 threats_detected.append(item)
+            cleaned = _redact_nl_injection_lines(cleaned)
 
         def _sanitize_block_match(
             match: re.Match[str], open_tok: str, close_tok: str
@@ -375,7 +421,8 @@ class AirlockSanitizer:
 
             b64_hits = _detect_suspicious_base64(block_text)
             for hit in b64_hits:
-                high_confidence_threat = high_confidence_threat or bool(hit["high_confidence"])
+                if hit["decoded_injections"]:
+                    high_confidence_threat = True
                 reasons.append("SUSPICIOUS_BASE64")
                 threats_detected.append(
                     {
@@ -436,7 +483,8 @@ class AirlockSanitizer:
                 comment_body = comment_match.group("body")
                 b64_hits = _detect_suspicious_base64(comment_body)
                 for hit in b64_hits:
-                    high_confidence_threat = high_confidence_threat or bool(hit["high_confidence"])
+                    if hit["decoded_injections"]:
+                        high_confidence_threat = True
                     line_reasons.append("SUSPICIOUS_BASE64")
                     threats_detected.append(
                         {

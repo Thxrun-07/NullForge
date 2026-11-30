@@ -15,7 +15,7 @@ from nullforge.vault.sandbox import detect_sandbox_runtime
 
 
 def _load_trace_records(trace_path: Path) -> list[dict[str, Any]]:
-    if not trace_path.exists():
+    if not trace_path.exists() or not trace_path.is_file():
         return []
     records: list[dict[str, Any]] = []
     for line in trace_path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -38,26 +38,52 @@ def build_report_model(
     diff_before: str | None = None,
     diff_after: str | None = None,
     planner_mode: str | None = None,
+    execution_id: str | None = None,
+    checkpoint_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Build a canonical report dictionary from ``trace.jsonl`` and optional ``AgentLoopResult``."""
     tpath = Path(trace_path).resolve()
-    events = _load_trace_records(tpath)
-    vr: AuditChainVerificationResult = verify_audit_log(tpath, allow_empty=True)
+    all_events = _load_trace_records(tpath)
+    if tpath.is_dir():
+        vr = AuditChainVerificationResult(
+            valid=False,
+            record_count=0,
+            execution_ids=(),
+            error=f"Audit log path is a directory, not a file: {tpath}",
+            chain_valid=False,
+            checkpoint_status="unavailable",
+        )
+    else:
+        vr = verify_audit_log(tpath, allow_empty=True, checkpoint_path=checkpoint_path)
     runtime_info = detect_sandbox_runtime(verify_daemon=False)
 
-    root_prev_hash = str(events[0].get("prev_hash") or "") if events else ""
-    first_record_hash = str(events[0].get("record_hash") or "") if events else ""
-    tail_hash = str(events[-1].get("record_hash") or "") if events else ""
+    root_prev_hash = str(all_events[0].get("prev_hash") or "") if all_events else ""
+    first_record_hash = str(all_events[0].get("record_hash") or "") if all_events else ""
+    tail_hash = str(all_events[-1].get("record_hash") or "") if all_events else ""
 
-    execution_id = (
-        result.execution_id
-        if result is not None and result.execution_id
-        else (
-            str(events[-1].get("execution_id") or "")
-            if events
-            else "unknown"
-        )
-    )
+    resolved_execution_id = ""
+    if isinstance(execution_id, str) and execution_id.strip():
+        resolved_execution_id = execution_id.strip()
+    elif result is not None and result.execution_id:
+        resolved_execution_id = result.execution_id
+    else:
+        for ev in reversed(all_events):
+            cand = ev.get("execution_id")
+            if isinstance(cand, str) and cand.strip():
+                resolved_execution_id = cand.strip()
+                break
+    if not resolved_execution_id:
+        resolved_execution_id = "unknown"
+
+    if resolved_execution_id != "unknown":
+        events = [
+            ev
+            for ev in all_events
+            if str(ev.get("execution_id") or "").strip() == resolved_execution_id
+        ]
+    else:
+        events = list(all_events)
+
     target_file = result.target_file if result is not None else ""
     if not target_file:
         for ev in events:
@@ -65,6 +91,16 @@ def build_report_model(
             if isinstance(res_map, dict) and isinstance(res_map.get("target_file"), str):
                 target_file = res_map["target_file"]
                 break
+        if not target_file:
+            for ev in events:
+                if ev.get("event_type") == "tool_execution" and ev.get("tool_name") in {
+                    "read_file",
+                    "patch_src_file",
+                }:
+                    args_map = ev.get("tool_arguments")
+                    if isinstance(args_map, dict) and isinstance(args_map.get("file_path"), str):
+                        target_file = args_map["file_path"]
+                        break
         if not target_file:
             target_file = "unknown"
 
@@ -87,23 +123,115 @@ def build_report_model(
     attempts_used = result.attempts_used if result is not None else 0
 
     if result is None and events:
-        last = events[-1]
-        termination_reason = str(last.get("termination_reason") or "")
-        et = str(last.get("event_type") or "")
-        if et == "patch_verified":
+        saw_patch = False
+        max_iter = 0
+        remediated_attempts: int | None = None
+        initial_exploit = False
+
+        for ev in events:
+            it_val = ev.get("iteration")
+            if isinstance(it_val, int) and not isinstance(it_val, bool):
+                max_iter = max(max_iter, it_val)
+
+            et_ev = str(ev.get("event_type") or "")
+            if et_ev == "exploit_confirmed":
+                initial_exploit = True
+            elif et_ev == "breach_unproven":
+                initial_exploit = False
+            elif et_ev == "remediation_verified":
+                res_map = ev.get("result")
+                if isinstance(res_map, dict):
+                    att = res_map.get("attempts_used")
+                    if isinstance(att, int) and not isinstance(att, bool):
+                        remediated_attempts = att
+            elif et_ev == "tool_execution":
+                tname = str(ev.get("tool_name") or "")
+                res_map = ev.get("result") if isinstance(ev.get("result"), dict) else {}
+                args_map = (
+                    ev.get("tool_arguments") if isinstance(ev.get("tool_arguments"), dict) else {}
+                )
+                if tname == "patch_src_file" and ev.get("success") is True:
+                    saw_patch = True
+                    fp = args_map.get("file_path")
+                    if isinstance(fp, str) and fp:
+                        patched_files.append(fp)
+                elif (
+                    tname == "execute_exploit"
+                    and res_map.get("status") == "completed"
+                    and isinstance(res_map.get("exploit_succeeded"), bool)
+                ):
+                    if str(ev.get("state") or "") == "REVERIFYING_EXPLOIT" or saw_patch:
+                        post_patch_exploit = res_map["exploit_succeeded"]
+                    else:
+                        initial_exploit = res_map["exploit_succeeded"]
+                elif (
+                    tname == "run_test_suite"
+                    and res_map.get("status") in {"completed", "passed"}
+                    and isinstance(res_map.get("passed"), bool)
+                ):
+                    tests_passed = bool(res_map["passed"]) and res_map.get("exit_code") == 0
+
+        attempts_used = remediated_attempts if remediated_attempts is not None else max_iter
+
+        terminal_event_types = {
+            "remediation_verified",
+            "breach_unproven",
+            "tripwire_abort",
+            "killed_by_operator",
+            "inconclusive_termination",
+            "max_attempts_exceeded",
+            "error_termination",
+            "CIRCUIT_BREAKER_TRIPPED",
+        }
+        term_ev = next(
+            (ev for ev in reversed(events) if str(ev.get("event_type") or "") in terminal_event_types),
+            events[-1],
+        )
+        et = str(term_ev.get("event_type") or "")
+        termination_reason = str(
+            term_ev.get("termination_reason") or term_ev.get("reason") or ""
+        )
+
+        if et == "remediation_verified":
             status = "REMEDIATED"
+            termination_reason = termination_reason or "REMEDIATED"
             initial_exploit = True
             post_patch_exploit = False
             tests_passed = True
-        elif et in {"tripwire_abort", "killed_by_operator"}:
-            status = "TRIPWIRE_ABORTED"
         elif et == "breach_unproven":
             status = "BREACH_UNPROVEN"
+            termination_reason = termination_reason or "BREACH_UNPROVEN"
             initial_exploit = False
-        elif et == "CIRCUIT_BREAKER_TRIPPED":
+        elif et == "max_attempts_exceeded":
             status = "MAX_ATTEMPTS_EXCEEDED"
+            termination_reason = termination_reason or "MAX_ITERATIONS_EXCEEDED"
+        elif et == "inconclusive_termination":
+            status = "INCONCLUSIVE"
+            termination_reason = termination_reason or "INCONCLUSIVE"
+        elif et == "error_termination":
+            status = "ERROR"
+            termination_reason = termination_reason or str(
+                term_ev.get("error_category") or "UNKNOWN_ERROR"
+            )
+        elif et == "tripwire_abort":
+            status = "TRIPWIRE_ABORTED"
+            termination_reason = termination_reason or "TRIPWIRE_EXCEPTION"
+        elif et == "killed_by_operator":
+            termination_reason = termination_reason or "KILLED_BY_OPERATOR"
+            status = (
+                "MAX_ATTEMPTS_EXCEEDED"
+                if termination_reason == "BUDGET_EXCEEDED"
+                else "TRIPWIRE_ABORTED"
+            )
+        elif et == "CIRCUIT_BREAKER_TRIPPED":
+            if termination_reason == "TRIPWIRE_EXCEPTION":
+                status = "TRIPWIRE_ABORTED"
+            elif termination_reason in {"MAX_ITERATIONS_EXCEEDED", "BUDGET_EXCEEDED"}:
+                status = "MAX_ATTEMPTS_EXCEEDED"
+            else:
+                status = "ERROR"
         else:
-            status = str(last.get("status") or "UNKNOWN").upper()
+            status = str(term_ev.get("status") or "UNKNOWN").upper()
 
     if status == "REMEDIATED":
         verdict = "BREACH CONFIRMED -> BLOCKED (VERIFIED)"
@@ -141,7 +269,7 @@ def build_report_model(
     ]
 
     return {
-        "execution_id": execution_id,
+        "execution_id": resolved_execution_id,
         "planner_mode": inferred_mode,
         "isolation_mode": str(runtime_info.get("label", "unknown")),
         "target_file": target_file,
@@ -361,6 +489,8 @@ def export_report(
     diff_before: str | None = None,
     diff_after: str | None = None,
     planner_mode: str | None = None,
+    execution_id: str | None = None,
+    checkpoint_path: str | Path | None = None,
 ) -> Path:
     """Export ``trace_path`` to ``md``, ``html``, or ``sarif`` on disk."""
     norm_fmt = fmt.strip().lower()
@@ -379,6 +509,8 @@ def export_report(
         diff_before=diff_before,
         diff_after=diff_after,
         planner_mode=planner_mode,
+        execution_id=execution_id,
+        checkpoint_path=checkpoint_path,
     )
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
